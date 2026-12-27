@@ -1268,6 +1268,27 @@ class TestEcho:
         output, code = self.run(script, monkeypatch, tmp_path, "hang", True, Crashed())
         assert code == script.CRASHED_CODE and "SpringBoard crashed" in output
 
+    def test_phases_are_announced(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                  capsys: pytest.CaptureFixture[str]) -> None:
+        stub = tmp_path / "phases.py"
+        stub.write_text("print('** BUILD SUCCEEDED **', flush=True)\n"
+                        "print(\"Test Suite 'All tests' started at now\", flush=True)\n", encoding="utf-8")
+        script.run_watched([sys.executable, "-I", str(stub)], Path.cwd(), time.monotonic() + 30, None, echo=True)
+        shown = capsys.readouterr().out
+        assert shown.index("phase: build done") < shown.index("phase: testing started")
+
+    def test_a_silent_run_gets_a_heartbeat(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                           capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setattr(script, "HEARTBEAT_EVERY", 0.2)
+        self.run(script, monkeypatch, tmp_path, "hang", True, None, deadline=1.5)
+        assert "still running after" in capsys.readouterr().out
+
+    def test_no_heartbeat_without_the_flag(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                           capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setattr(script, "HEARTBEAT_EVERY", 0.2)
+        self.run(script, monkeypatch, tmp_path, "hang", False, None, deadline=1.5)
+        assert "still running" not in capsys.readouterr().out
+
 
 class TestPreview:
     def test_a_preview_builds_for_its_own_simulator(self, script: ModuleType) -> None:

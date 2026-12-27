@@ -125,6 +125,12 @@ NO_SCENE:        str                 = "hosted app has no window scene"
 WATCH_EVERY:     Seconds             = 5.0
 KILL_GRACE:      Seconds             = 10.0
 # the lines of xcodebuild's output a GitHub run shows as they come: each test's and suite's result, and the totals
+HEARTBEAT_EVERY: Seconds             = 60.0
+PHASE_LINES:     tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^\*\* (TEST )?BUILD SUCCEEDED \*\*"), "build done"),
+    (re.compile(r"^\*\* (TEST )?BUILD FAILED \*\*"),    "build failed"),
+    (re.compile(r"^Test Suite 'All tests' started"),     "testing started"),
+)
 RESULT_LINE:     re.Pattern[str]     = re.compile(r"^(Test (Case|Suite) .* (passed|failed)|\s*Executed \d+ tests?|[✔✘] )")
 SAFE_NAME:       re.Pattern[str]     = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_/ .-]*$")
 FAILURE_MARKERS: tuple[str, ...]     = (" error: ", "** BUILD FAILED **", "** TEST FAILED **", "✘", "' failed (")
@@ -479,6 +485,8 @@ class XcodeRun:
             print(f"error: could not make the simulator {self.device} ({TEST_TYPE}); nothing was run")
             return TEST_DEVICE_FAILED
         silence_posterboard(self.device)
+        if self.runner:
+            print(f"phase: simulator ready ({self.device})", flush=True)
         try:
             code = self.run_xcodebuild(watch)
             log = (self.root / LOG_FILE).read_text(encoding="utf-8", errors="replace")
@@ -519,6 +527,8 @@ class XcodeRun:
         # a failed run still leaves its result bundle, and the next run refuses to overwrite it
         shutil.rmtree(self.root / RESULT_BUNDLE, ignore_errors=True)
         started = time.monotonic()
+        if self.runner:
+            print(f"phase: xcodebuild {self.action} started", flush=True)
         output, code = run_watched(self.to_argv(), self.root, run_deadline(started), watch, echo=self.runner)
         log = self.root / LOG_FILE
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -606,7 +616,8 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
                 echo: bool = False) -> tuple[str, int]:
     """
     Run xcodebuild to its end, unless a SpringBoard crash or the deadline comes first: either kills it.
-    With echo, each result line (RESULT_LINE) is printed as xcodebuild writes it, for a log read while the run goes.
+    With echo, each result line (RESULT_LINE) and phase change (PHASE_LINES) is printed as xcodebuild writes it, and a
+    heartbeat line every HEARTBEAT_EVERY of silence, for a log read while the run goes.
     """
     # in this script's process group, never a session of its own: MICA ends the group when it ends the script
     proc = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -625,6 +636,8 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
                     return output, proc.returncode
                 except subprocess.TimeoutExpired:
                     pass
+            if reader and reader.quiet_for() >= HEARTBEAT_EVERY:
+                reader.beat()
             if watch and (crash := watch.first_crash()):
                 return killed(proc, f"error: SpringBoard crashed in the simulator ({crash.name}), so the run was "
                                     f"stopped at its first crash; the shared library cache may be gone: {REPAIR}",
@@ -647,24 +660,40 @@ class EchoReader:
     """
     A thread that reads xcodebuild's output line by line, printing the result lines as they come.
     """
-    thread: threading.Thread
-    lines:  list[str]
+    thread:  threading.Thread
+    lines:   list[str]
+    started: Seconds = field(default_factory=time.monotonic)
+    spoke:   Seconds = field(default_factory=time.monotonic)
 
     @classmethod
     def start(cls, proc: subprocess.Popen[str]) -> Self:
         lines: list[str] = []
         assert proc.stdout is not None
         stream = proc.stdout
+        reader = cls(threading.Thread(), lines)
 
         def read() -> None:
             for line in stream:
                 lines.append(line)
                 if RESULT_LINE.match(line):
-                    print(line.rstrip(), flush=True)
+                    reader.say(line.rstrip())
+                elif phase := next((said for pattern, said in PHASE_LINES if pattern.match(line)), None):
+                    reader.say(f"phase: {phase}")
 
-        thread = threading.Thread(target=read, daemon=True)
-        thread.start()
-        return cls(thread, lines)
+        reader.thread = threading.Thread(target=read, daemon=True)
+        reader.thread.start()
+        return reader
+
+    def say(self, text: str) -> None:
+        print(text, flush=True)
+        self.spoke = time.monotonic()
+
+    def quiet_for(self) -> Seconds:
+        return time.monotonic() - self.spoke
+
+    def beat(self) -> None:
+        last = self.lines[-1].strip()[:100] if self.lines else "nothing yet"
+        self.say(f"still running after {round((time.monotonic() - self.started) / 60)} min; last output: {last}")
 
     def finished(self, timeout: Seconds) -> bool:
         self.thread.join(timeout)

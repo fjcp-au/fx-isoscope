@@ -52,6 +52,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 from dataclasses import dataclass, field
@@ -123,6 +124,8 @@ NO_SCENE:        str                 = "hosted app has no window scene"
 # how often a running xcodebuild is checked for a crash and the deadline
 WATCH_EVERY:     Seconds             = 5.0
 KILL_GRACE:      Seconds             = 10.0
+# the lines of xcodebuild's output a GitHub run shows as they come: each test's and suite's result, and the totals
+RESULT_LINE:     re.Pattern[str]     = re.compile(r"^(Test (Case|Suite) .* (passed|failed)|\s*Executed \d+ tests?|[✔✘] )")
 SAFE_NAME:       re.Pattern[str]     = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_/ .-]*$")
 FAILURE_MARKERS: tuple[str, ...]     = (" error: ", "** BUILD FAILED **", "** TEST FAILED **", "✘", "' failed (")
 WARNING_MARKER:  str                 = " warning: "
@@ -516,7 +519,7 @@ class XcodeRun:
         # a failed run still leaves its result bundle, and the next run refuses to overwrite it
         shutil.rmtree(self.root / RESULT_BUNDLE, ignore_errors=True)
         started = time.monotonic()
-        output, code = run_watched(self.to_argv(), self.root, run_deadline(started), watch)
+        output, code = run_watched(self.to_argv(), self.root, run_deadline(started), watch, echo=self.runner)
         log = self.root / LOG_FILE
         log.parent.mkdir(parents=True, exist_ok=True)
         log.write_text(output, encoding="utf-8")
@@ -599,28 +602,36 @@ def dyld_cache_present() -> bool:
         return False
 
 
-def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatch | None) -> tuple[str, int]:
+def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatch | None,
+                echo: bool = False) -> tuple[str, int]:
     """
     Run xcodebuild to its end, unless a SpringBoard crash or the deadline comes first: either kills it.
+    With echo, each result line (RESULT_LINE) is printed as xcodebuild writes it, for a log read while the run goes.
     """
     # in this script's process group, never a session of its own: MICA ends the group when it ends the script
     proc = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                             errors="replace")
+    reader = EchoReader.start(proc) if echo else None
     try:
         while True:
-            try:
-                # a communicate() that times out keeps what it has read for the next
-                output, _ = proc.communicate(timeout=WATCH_EVERY)
-                return output, proc.returncode
-            except subprocess.TimeoutExpired:
-                pass
+            if reader:
+                if reader.finished(WATCH_EVERY):
+                    proc.wait()
+                    return reader.text(), proc.returncode
+            else:
+                try:
+                    # a communicate() that times out keeps what it has read for the next
+                    output, _ = proc.communicate(timeout=WATCH_EVERY)
+                    return output, proc.returncode
+                except subprocess.TimeoutExpired:
+                    pass
             if watch and (crash := watch.first_crash()):
                 return killed(proc, f"error: SpringBoard crashed in the simulator ({crash.name}), so the run was "
                                     f"stopped at its first crash; the shared library cache may be gone: {REPAIR}",
-                              CRASHED_CODE)
+                              CRASHED_CODE, reader)
             if time.monotonic() >= deadline:
                 return killed(proc, f"error: xcodebuild timed out after {RUN_TIMEOUT // 60} min and was killed",
-                              TIMED_OUT_CODE)
+                              TIMED_OUT_CODE, reader)
     finally:
         # a kill of this script (SIGTERM, SIGINT, SIGHUP) takes the build with it
         if proc.poll() is None:
@@ -631,8 +642,45 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
             proc.wait()
 
 
-def killed(proc: subprocess.Popen[str], why: str, code: int) -> tuple[str, int]:
+@dataclass
+class EchoReader:
+    """
+    A thread that reads xcodebuild's output line by line, printing the result lines as they come.
+    """
+    thread: threading.Thread
+    lines:  list[str]
+
+    @classmethod
+    def start(cls, proc: subprocess.Popen[str]) -> Self:
+        lines: list[str] = []
+        assert proc.stdout is not None
+        stream = proc.stdout
+
+        def read() -> None:
+            for line in stream:
+                lines.append(line)
+                if RESULT_LINE.match(line):
+                    print(line.rstrip(), flush=True)
+
+        thread = threading.Thread(target=read, daemon=True)
+        thread.start()
+        return cls(thread, lines)
+
+    def finished(self, timeout: Seconds) -> bool:
+        self.thread.join(timeout)
+        return not self.thread.is_alive()
+
+    def text(self) -> str:
+        return "".join(self.lines)
+
+
+def killed(proc: subprocess.Popen[str], why: str, code: int, reader: EchoReader | None = None) -> tuple[str, int]:
     proc.kill()
+    if reader:
+        # a child holding the pipe open past the kill leaves the thread reading: take what it has
+        reader.finished(KILL_GRACE)
+        proc.wait()
+        return f"{reader.text()}\n{why}", code
     try:
         output, _ = proc.communicate(timeout=KILL_GRACE)
     except subprocess.TimeoutExpired as gone:

@@ -3,6 +3,7 @@ Tests for the xcode-test reported script (.microspace/reported-scripts/xcode-tes
 """
 
 import importlib.util
+import io
 import itertools
 import json
 import os
@@ -113,6 +114,14 @@ class FakeXcodebuild:
         if self.returncode is None:
             self.returncode = self.code
         return self.output, None
+
+    @property
+    def stdout(self) -> io.StringIO:
+        """
+        What an echoing run reads: all of the output at once, after which the build has ended.
+        """
+        self.returncode = self.code
+        return io.StringIO(self.output)
 
     def kill(self) -> None:
         self.log.append(("kill",))
@@ -1192,6 +1201,72 @@ class TestRealStop:
         assert started[0].returncode == -signal.SIGKILL, "TERM was ignored, so it was killed"
         assert took < MICA_KILL_GRACE / 3, f"ended {took:.1f} s after the stop"
         assert int(group.read_text(encoding="utf-8")) == os.getpgid(0), "in the script's process group"
+
+
+# a build that prints a passed test, other noise, a failed test and the totals, then waits to be killed (argv 1 = "hang")
+ECHO_STUB: str = """\
+import sys, time
+print("compiling", flush=True)
+print("Test Case '-[FXIsoscopeTests.A testOne]' passed (0.1 seconds).", flush=True)
+print("Test Case '-[FXIsoscopeTests.A testTwo]' failed (0.2 seconds).", flush=True)
+print("     Executed 2 tests, with 1 failure", flush=True)
+if sys.argv[1] == "hang":
+    time.sleep(60)
+"""
+
+
+class TestEcho:
+    """
+    With echo, a runner's log shows each test's result while xcodebuild runs.
+    """
+
+    def run(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, echo: bool,
+            watch: Any, deadline: float = 30) -> tuple[str, int]:
+        monkeypatch.setattr(script, "WATCH_EVERY", 0.1)
+        monkeypatch.setattr(script, "KILL_GRACE", 2.0)
+        (stub := tmp_path / "build.py").write_text(ECHO_STUB, encoding="utf-8")
+        return script.run_watched([sys.executable, "-I", str(stub), mode], Path.cwd(), time.monotonic() + deadline,
+                                  watch, echo=echo)
+
+    def test_results_appear_before_the_run_ends(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        seen: list[str] = []
+
+        class Looking:
+            def first_crash(self) -> None:
+                seen.append(capsys.readouterr().out)
+                if "Executed 2 tests" in "".join(seen):
+                    script.stop(signal.SIGTERM, None)
+
+        with pytest.raises(SystemExit):
+            self.run(script, monkeypatch, tmp_path, "hang", True, Looking())
+        shown = "".join(seen)
+        assert "testOne]' passed" in shown and "testTwo]' failed" in shown and "Executed 2 tests" in shown
+        assert "compiling" not in shown, "only result lines are echoed"
+
+    def test_the_whole_output_is_still_returned(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        output, code = self.run(script, monkeypatch, tmp_path, "end", True, None)
+        assert code == 0 and "compiling" in output and "testOne]' passed" in output
+        assert "testOne]' passed" in capsys.readouterr().out
+
+    def test_no_echo_without_the_flag(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                      capsys: pytest.CaptureFixture[str]) -> None:
+        output, _ = self.run(script, monkeypatch, tmp_path, "end", False, None)
+        assert "testOne]' passed" in output and capsys.readouterr().out == ""
+
+    def test_a_deadline_kills_it_and_keeps_the_output(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                      tmp_path: Path) -> None:
+        output, code = self.run(script, monkeypatch, tmp_path, "hang", True, None, deadline=1)
+        assert code == script.TIMED_OUT_CODE and "Executed 2 tests" in output and "timed out" in output
+
+    def test_a_crash_kills_it(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        class Crashed:
+            def first_crash(self) -> Path:
+                return Path("SpringBoard.ips")
+
+        output, code = self.run(script, monkeypatch, tmp_path, "hang", True, Crashed())
+        assert code == script.CRASHED_CODE and "SpringBoard crashed" in output
 
 
 class TestPreview:

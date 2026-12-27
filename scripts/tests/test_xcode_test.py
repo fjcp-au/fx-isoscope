@@ -1260,6 +1260,17 @@ class TestEcho:
         output, code = self.run(script, monkeypatch, tmp_path, "hang", True, None, deadline=1)
         assert code == script.TIMED_OUT_CODE and "Executed 2 tests" in output and "timed out" in output
 
+    def test_a_timeout_names_the_phase_it_stopped_in(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                     tmp_path: Path) -> None:
+        output, _ = self.run(script, monkeypatch, tmp_path, "hang", True, None, deadline=1)
+        assert "in the phase: building" in output
+
+    def test_a_run_outside_the_queue_counts_from_the_scripts_start(self, script: ModuleType,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(script.IN_SLOT, raising=False)
+        monkeypatch.setattr(script, "SCRIPT_STARTED", time.time() - 600)
+        assert script.run_deadline(0.0) == pytest.approx(script.RUN_TIMEOUT - 600, abs=5)
+
     def test_a_crash_kills_it(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         class Crashed:
             def first_crash(self) -> Path:

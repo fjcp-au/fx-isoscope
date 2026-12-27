@@ -107,6 +107,7 @@ TEST_ALLOWANCE:  int                 = 120
 # the whole run is killed after this many seconds (a runner that never launches, a simulator gone bad):
 # under the 30 minutes MICA's tool call waits in silence, so a long run still reports
 RUN_TIMEOUT:     int                 = 1740
+SCRIPT_STARTED:  float               = time.time()
 # a UI half that takes longer has grown past a fair share of RUN_TIMEOUT: its report says to move a class
 REBALANCE_AFTER: int                 = 1200
 SIMCTL_TIMEOUT:  int                 = 120
@@ -273,7 +274,8 @@ def run_deadline(started: Seconds) -> Seconds:
     The monotonic time the tool call's limit comes, for a run that started at `started` (monotonic): a wait for the
     slot counts against it.
     """
-    began = queued_since() or time.time()
+    # a run outside the queue (GitHub) counts from the script's own start, so the setup before xcodebuild counts too
+    began = queued_since() or SCRIPT_STARTED
     return started + (began + RUN_TIMEOUT - time.time())
 
 
@@ -666,6 +668,7 @@ class EchoReader:
     lines:   list[str]
     started: Seconds = field(default_factory=time.monotonic)
     spoke:   Seconds = field(default_factory=time.monotonic)
+    phase:   str     = "building"
 
     @classmethod
     def start(cls, proc: subprocess.Popen[str]) -> Self:
@@ -680,6 +683,7 @@ class EchoReader:
                 if RESULT_LINE.match(line):
                     reader.say(line.rstrip())
                 elif phase := next((said for pattern, said in PHASE_LINES if pattern.match(line)), None):
+                    reader.phase = phase
                     reader.say(f"phase: {phase}")
 
         reader.thread = threading.Thread(target=read, daemon=True)
@@ -695,7 +699,8 @@ class EchoReader:
 
     def beat(self) -> None:
         last = self.lines[-1].strip()[:100] if self.lines else "nothing yet"
-        self.say(f"still running after {round((time.monotonic() - self.started) / 60)} min; last output: {last}")
+        self.say(f"still running after {round((time.monotonic() - self.started) / 60)} min, phase {self.phase}; "
+                 f"last output: {last}")
 
     def finished(self, timeout: Seconds) -> bool:
         self.thread.join(timeout)
@@ -711,7 +716,7 @@ def killed(proc: subprocess.Popen[str], why: str, code: int, reader: EchoReader 
         # a child holding the pipe open past the kill leaves the thread reading: take what it has
         reader.finished(KILL_GRACE)
         proc.wait()
-        return f"{reader.text()}\n{why}", code
+        return f"{reader.text()}\n{why} (in the phase: {reader.phase})", code
     try:
         output, _ = proc.communicate(timeout=KILL_GRACE)
     except subprocess.TimeoutExpired as gone:

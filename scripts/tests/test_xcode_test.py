@@ -1272,10 +1272,10 @@ class TestEcho:
                                   capsys: pytest.CaptureFixture[str]) -> None:
         stub = tmp_path / "phases.py"
         stub.write_text("print('** BUILD SUCCEEDED **', flush=True)\n"
-                        "print(\"Test Suite 'All tests' started at now\", flush=True)\n", encoding="utf-8")
+                        "print(\"Test Suite 'Selected tests' started at now\", flush=True)\n", encoding="utf-8")
         script.run_watched([sys.executable, "-I", str(stub)], Path.cwd(), time.monotonic() + 30, None, echo=True)
         shown = capsys.readouterr().out
-        assert shown.index("phase: build done") < shown.index("phase: testing started")
+        assert shown.index("phase: build done\n") < shown.index("phase: build done, testing started")
 
     def test_a_silent_run_gets_a_heartbeat(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
                                            capsys: pytest.CaptureFixture[str]) -> None:

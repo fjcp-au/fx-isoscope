@@ -124,13 +124,15 @@ NO_SCENE:        str                 = "hosted app has no window scene"
 # how often a running xcodebuild is checked for a crash and the deadline
 WATCH_EVERY:     Seconds             = 5.0
 KILL_GRACE:      Seconds             = 10.0
-# the lines of xcodebuild's output a GitHub run shows as they come: each test's and suite's result, and the totals
+# a GitHub run prints a line after this long with no output from xcodebuild
 HEARTBEAT_EVERY: Seconds             = 60.0
+# a test action prints no BUILD SUCCEEDED: its first suite line ("All tests", or "Selected tests" with -only-testing) ends the build
 PHASE_LINES:     tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"^\*\* (TEST )?BUILD SUCCEEDED \*\*"), "build done"),
-    (re.compile(r"^\*\* (TEST )?BUILD FAILED \*\*"),    "build failed"),
-    (re.compile(r"^Test Suite 'All tests' started"),     "testing started"),
+    (re.compile(r"^\*\* (TEST )?BUILD SUCCEEDED \*\*"),            "build done"),
+    (re.compile(r"^\*\* (TEST )?BUILD FAILED \*\*"),               "build failed"),
+    (re.compile(r"^Test Suite '(All|Selected) tests' started"),   "build done, testing started"),
 )
+# the lines of xcodebuild's output a GitHub run shows as they come: each test's and suite's result, and the totals
 RESULT_LINE:     re.Pattern[str]     = re.compile(r"^(Test (Case|Suite) .* (passed|failed)|\s*Executed \d+ tests?|[✔✘] )")
 SAFE_NAME:       re.Pattern[str]     = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_/ .-]*$")
 FAILURE_MARKERS: tuple[str, ...]     = (" error: ", "** BUILD FAILED **", "** TEST FAILED **", "✘", "' failed (")

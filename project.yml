@@ -1,0 +1,199 @@
+# XcodeGen spec for fx-isoscope, the iPhone app. Generate the project with
+# scripts/make-project (it fills in the signing team); the .xcodeproj is not committed.
+name: FXIsoscope
+options:
+  bundleIdPrefix: au.fjcp
+  deploymentTarget:
+    iOS: "27.0"
+  createIntermediateGroups: true
+packages:
+  # The libraries both apps share (the pairing link and transcript row shapes, the
+  # presentation, fx-macroharness's protocol and MICA's), pinned to a tagged release of
+  # fx-scopekit, a sibling checkout (fx-agents/scopes/fx-scopekit), never a live one.
+  fx-scopekit:
+    url: ../fx-scopekit
+    exactVersion: 30.14.0
+  # The terminal emulator for harness terminal sessions, pinned exactly to the
+  # Mac's version (fx-macroscope's Package.swift: SwiftTerm 2's API is in flux). It runs a
+  # build-tool plugin, which each Mac trusts once in Xcode (Trust & Enable); xcodebuild
+  # stops on it until then (or pass -skipPackagePluginValidation).
+  SwiftTerm:
+    url: https://github.com/migueldeicaza/SwiftTerm.git
+    exactVersion: 1.99.0
+  # The editor's text view and its Tree-sitter highlighting, the Mac editor's (fx-macroscope's
+  # Package.swift), pinned exactly: STTextView 2.4.1 is GPLv3 (or a commercial licence), fine
+  # while the app installs only on its owner's own phones (docs/technical-design.md, "Licences").
+  # The plugin (MIT) is pinned by revision (its tag 0.8.1's commit): it pins Neon to a commit
+  # of a fork, which SwiftPM accepts only beneath a revision pin.
+  STTextView:
+    url: https://github.com/krzyzanowskim/STTextView
+    exactVersion: 2.4.1
+  STTextView-Plugin-Neon:
+    url: https://github.com/krzyzanowskim/STTextView-Plugin-Neon
+    revision: 5a30db4ce7908a5414e7b499e2379bdc49991cd1
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: ${FX_DEVELOPMENT_TEAM}
+    # The app's own version, independent of the Mac app's since the split.
+    MARKETING_VERSION: "1.235.2"
+    CURRENT_PROJECT_VERSION: "277"
+targets:
+  FXIsoscope:
+    type: application
+    platform: iOS
+    sources:
+      - path: FXIsoscope
+      # An Icon Composer icon: the macroscope logo, an exact copy of the Mac app's
+      # (fx-macroscope's Support/icon, generated from fx-agents-logos). Listed as a
+      # resource so Xcode's actool compiles it into Assets.car.
+      - path: Support/icon/AppIcon.icon
+        buildPhase: resources
+    dependencies:
+      - package: fx-scopekit
+        product: MacsRemoteAPI
+      - package: fx-scopekit
+        product: MacsShared
+      - package: fx-scopekit
+        product: MacsSharedSwiftUI
+      - package: fx-scopekit
+        product: MacsSharedCore
+      - package: fx-scopekit
+        product: MacroHarness
+      - package: fx-scopekit
+        product: MicroProtocol
+      - package: fx-scopekit
+        product: ShellMarks
+      - package: fx-scopekit
+        product: ShellMarksSwiftTerm
+      - package: fx-scopekit
+        product: MamaProtocol
+      - package: fx-scopekit
+        product: NanoChat
+      - package: fx-scopekit
+        product: EditorCore
+      # The suite's plain logs (scopekit 24.1.0): Documents/logs/fx-isoscope/ (AppLog).
+      - package: fx-scopekit
+        product: FXLog
+      - package: SwiftTerm
+      - package: STTextView
+        product: STTextView
+      - package: STTextView-Plugin-Neon
+        product: STTextView-Plugin-Neon
+      # The "Speak to …" Live Activity's views (embedded in the app's PlugIns).
+      - target: FXIsoscopeWidgets
+        embed: true
+    settings:
+      base:
+        # Was au.fjcp.fx-isoscope1 until another team claimed it (hard-won-knowledge.md).
+        PRODUCT_BUNDLE_IDENTIFIER: au.fjcp.fx-isoscope
+        PRODUCT_NAME: FXIsoscope
+        INFOPLIST_FILE: FXIsoscope/Info.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # iPhone and iPad, one build: the iPad's layout is `SplitLayout`.
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        # Push notifications (fx-macroharness 1.2.0 sends them through APNs): the
+        # explicit App ID has the capability. Every build is development-signed, so APNs
+        # is its sandbox; the app reads the same value from Info.plist (FXAPSEnvironment)
+        # to tell each harness which APNs to use.
+        # The CarPlay entitlement (com.apple.developer.carplay-voice-based-conversation) is in
+        # FXIsoscope-CarPlay.entitlements, which a device build can only be signed with once
+        # the App ID has the CarPlay capability and the provisioning profile carries it (Apple
+        # approved the entitlement for the account on 20 Nov 2026). CARPLAY_ENTITLED picks the
+        # file: YES (the default, since the approval), or NO for a device build while the App
+        # ID or the profile lacks the capability (installs then work, without CarPlay).
+        CARPLAY_ENTITLED: "YES"
+        CARPLAY_ENTITLEMENTS_SUFFIX_NO: ""
+        CARPLAY_ENTITLEMENTS_SUFFIX_YES: "-CarPlay"
+        CODE_SIGN_ENTITLEMENTS: "FXIsoscope/FXIsoscope$(CARPLAY_ENTITLEMENTS_SUFFIX_$(CARPLAY_ENTITLED)).entitlements"
+        APS_ENVIRONMENT: development
+        SWIFT_STRICT_CONCURRENCY: complete
+        ENABLE_PREVIEWS: YES
+  # The widget extension: only the "Speak to …" Live Activity (docs/technical-design.md,
+  # "Live Activity"). Its sources sit under Support/ (the sandbox makes no new top-level
+  # folders); SpeakActivity.swift, the attributes and the tap link, is the app's own file,
+  # compiled into both. iPhone and iPad like the app (the app starts the activity on the
+  # iPhone only). No App Group: the app updates the activity through ActivityKit.
+  FXIsoscopeWidgets:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: Support/FXIsoscopeWidgets
+      - path: FXIsoscope/LiveActivity/SpeakActivity.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: au.fjcp.fx-isoscope.widgets
+        PRODUCT_NAME: FXIsoscopeWidgets
+        INFOPLIST_FILE: Support/FXIsoscopeWidgets/Info.plist
+        TARGETED_DEVICE_FAMILY: "1,2"
+        CODE_SIGN_STYLE: Automatic
+        SKIP_INSTALL: YES
+        SWIFT_STRICT_CONCURRENCY: complete
+  # Unit tests (Swift Testing): the app's state and its pretend Mac, hosted in the app.
+  FXIsoscopeTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: FXIsoscopeTests
+    dependencies:
+      - target: FXIsoscope
+      - package: fx-scopekit
+        product: MacsRemoteAPI
+      - package: fx-scopekit
+        product: MacsShared
+      - package: fx-scopekit
+        product: MacsSharedSwiftUI
+      - package: fx-scopekit
+        product: MacsSharedCore
+      - package: fx-scopekit
+        product: MacroHarness
+      - package: fx-scopekit
+        product: MicroProtocol
+      - package: fx-scopekit
+        product: ShellMarks
+      - package: fx-scopekit
+        product: ShellMarksSwiftTerm
+      - package: fx-scopekit
+        product: MamaProtocol
+      - package: fx-scopekit
+        product: NanoChat
+      - package: fx-scopekit
+        product: EditorCore
+      - package: fx-scopekit
+        product: FXLog
+      - package: SwiftTerm
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: au.fjcp.fx-isoscope.tests
+        GENERATE_INFOPLIST_FILE: YES
+  # UI tests (XCUITest): the app driven through its screens in demo mode.
+  FXIsoscopeUITests:
+    type: bundle.ui-testing
+    platform: iOS
+    sources:
+      - path: FXIsoscopeUITests
+    dependencies:
+      - target: FXIsoscope
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: au.fjcp.fx-isoscope.uitests
+        GENERATE_INFOPLIST_FILE: YES
+schemes:
+  FXIsoscope:
+    build:
+      targets:
+        FXIsoscope: all
+    run:
+      config: Debug
+      # The log's level (AppLog): tick it in the scheme to log at debug.
+      commandLineArguments:
+        "--log-level debug": false
+    test:
+      config: Debug
+      targets:
+        - FXIsoscopeTests
+        - name: FXIsoscopeUITests
+          randomExecutionOrder: true
+    archive:
+      config: Release

@@ -1,0 +1,10 @@
+# Long-running scripts that fx-macroharness runs while FXMacroscope is open, and stops when it quits
+# (fx-agents-arch's docs/2026-12-02-app-owned-processes-design.md). Read at the harness's start.
+# Was processes.toml until fx-macroharness 1.192.0 (item 231716).
+
+# The install page's web server, which publish-iphone publishes into; tailscale serve's /fxisoscope reaches it.
+[[process]]
+name   = "install-page"
+title  = "isos-install-page"
+script = "_ota_server.py"
+args   = ["build/ota/public", "8791"]

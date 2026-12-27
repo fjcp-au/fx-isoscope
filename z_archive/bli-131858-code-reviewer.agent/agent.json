@@ -1,0 +1,9 @@
+{
+  "format": "fx-agent",
+  "version": 1,
+  "stamp": "2026-12-20-002051+1100",
+  "name": "bli-131858-code-reviewer",
+  "role": "review",
+  "starter": "isos/queue-tool",
+  "started": "2026-12-20T00:20:51+11:00"
+}

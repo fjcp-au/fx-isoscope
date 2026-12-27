@@ -1,0 +1,854 @@
+#!/usr/bin/env -S uv run --script
+# ---
+# description: build or test fx-isoscope with xcodebuild on the iPhone simulator, on the host (xcodebuild cannot run in the sandbox), as a reported script, so it runs with no prompt and every run goes into the audit trail. a test run's build can be reused by `test-without-building` (e.g. each UI half and the iPad class after one `build-for-testing`). the UI suite runs in two halves, `ui-1` then `ui-2`, each well inside the tool call's 30 minutes; a whole-suite run (`ui`, `all`) is refused. generates FXIsoscope.xcodeproj first when it is missing (scripts/make-project), clears the previous result bundle (a stale one makes xcodebuild exit 64), and builds into build/. with `worktree` it builds and tests that engineer's git worktree (worktrees/<name>/) instead of the main checkout, with its own build/, log and project. test runs skip xcodebuild's diagnostics collection after a failure (it timed out at 600 s here). a test run first checks the simulator's shared library cache (/Library/Developer/CoreSimulator/Caches/dyld/ not empty) and refuses, booting nothing, when it is gone (SpringBoard would crash again and again); during the run it stops xcodebuild at the first SpringBoard crash report. both name the repair, backlog item 154028. a test run from a worktree, with no `device`, runs on its own simulator `FX Test <worktree>` (made on first use), and when it ends it shuts down only its own destination (and any parallel clones) and deletes `FX Test <worktree>` with its data, pass, fail, timeout, crash or kill. a stop (SIGTERM, SIGINT, SIGHUP) kills xcodebuild at once and shuts down the simulators; xcodebuild stays in this script's process group, which MICA kills when it ends the script. returns the exit code, the run's wall-clock time, every failure and compile-error line, every distinct warning line, the tests' times (per class, then the slowest tests), then the tail of the output, and, after a UI half that took over 20 min, a last line saying to move a class between the halves; the whole output is kept in build/xcode-test.log. `preview` (with `screen`) builds the app and leaves it running in demo mode on that `FX_DEMO_SCREEN` in its own simulator, `FX Preview`, with the Simulator window open, for the user to look at on his Mac (backlog item 110446). the simulator is left running when the script ends, no test run ever boots or shuts it down, and `preview-stop` shuts it down. every run goes through the build tool, as the script runs itself inside `build-queue run` (the `build-queue` executable on PATH), which waits for a slot (size 2 for a build, `build`, `build-for-testing` and `preview`; size 1 for a test run, even one that builds first) for the run's `item` and `priority`, passes the output and exit code through, and frees the slot when the run ends, pass, fail, timeout or kill.
+# args:
+#   - name: action
+#     arg-type: string
+#     description: "`preview` (build the app, install it in the simulator `FX Preview`, launch it in demo mode on `screen`, open the Simulator window, and leave it running), `preview-stop` (shut `FX Preview` down; touches no slot, pass `item` `none`), `test` (default: build, then run the tests), `build` (compile only, for a quick check), `build-for-testing` (build the app and the tests, run nothing) or `test-without-building` (run the tests from the last `test` or `build-for-testing` build: the halves and the iPad class need no rebuild; rebuild after any source change)."
+#   - name: suite
+#     arg-type: string
+#     description: "which tests: `unit` (FXIsoscopeTests, the default), `ui-1` (the biggest UI classes: WindowListUITests, AgentUITests, TranscriptFollowUITests) or `ui-2` (every other UI class but IPadLayoutUITests, which runs alone on the iPad) or `ipad` (IPadLayoutUITests on iPad Air 11; it names its own device, so give no `device`). the whole UI suite is `ui-1`, then `ui-2`; `ui` and `all` are refused. AGENTS.md says which to run when."
+#   - name: only
+#     arg-type: string
+#     description: optional `-only-testing:` target instead of a suite, e.g. `FXIsoscopeUITests/StatesUITests` or `FXIsoscopeUITests/AgentUITests/testApprovingRunsTheCommand`.
+#   - name: screen
+#     arg-type: string
+#     description: "for `preview`: the `FX_DEMO_SCREEN` value to open (`switcher`, `session`, `terminal`, or the screen a rework added)."
+#   - name: parallel
+#     arg-type: string
+#     description: optional number of simulator clones to run test classes on at once (e.g. `2`); omit to run them one at a time.
+#   - name: device
+#     arg-type: string
+#     description: optional simulator name (default `iPhone 18 Pro`).
+#   - name: item
+#     arg-type: string
+#     description: "unless `local` is false (required then): the backlog item the run is for, its 6-digit id (e.g. `051737`), or every item the build covers, comma separated with no spaces (`014302,031111`), or `none` (a pin move, a regression run): the build tool queues the run for them."
+#   - name: priority
+#     arg-type: string
+#     description: "the item's priority, for the build queue's order: `immediate`, `top`, `high`, `medium`, `low` or `none`. default: the item's own priority from the backlog, which the build queue looks up."
+#   - name: worktree
+#     arg-type: string
+#     description: "optional: an extra engineer's git worktree to build instead of the main checkout, by name (`engineer-2`, or an item's `bli-093928-engineer`): it must be a worktree of this repo at worktrees/<name>/."
+#   - name: local
+#     arg-type: string
+#     description: "default `true`: run on this Mac, in a build-queue slot, as before. `false`: a `test` runs on GitHub instead (the ci.yml run for the pushed commit, started if none; it waits, then reports; commit and push first; only once the repo is public, and `gh` is approved). `device` and `parallel` need `true`; `build`, `build-for-testing`, `test-without-building` and `preview` always run here."
+# timeout: 3000
+# ---
+
+"""
+Build or test fx-isoscope on the iPhone simulator with xcodebuild, on the host (a reported script).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import fcntl
+import json
+import math
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+from dataclasses import dataclass, field
+from pathlib     import Path
+from typing      import Iterator, Self
+
+from _github import GitHubRun, REFUSED_EXIT
+
+type AgentName = str
+type ItemID    = str
+type LineCount = int
+type Priority  = str
+type Seconds   = float
+type TestName  = str
+type UDID      = str
+
+# the main checkout; a run with --worktree builds worktrees/<name>/ under it instead
+WORKSPACE_ROOT:  Path                = Path(__file__).resolve().parents[2]
+WORKTREES:       str                 = "worktrees"
+WORKTREE_NAME:   re.Pattern[str]     = re.compile(r"^(engineer-[0-9]+|bli-[0-9]+-engineer)$")
+# project.yml reaches scopekit by ../fx-scopekit, so a worktree needs a link to it in worktrees/
+SCOPEKIT:        str                 = "fx-scopekit"
+PROJECT:         str                 = "FXIsoscope.xcodeproj"
+SCHEME:          str                 = "FXIsoscope"
+DEFAULT_DEVICE:  str                 = "iPhone 18 Pro"
+RESULT_BUNDLE:   str                 = "build/tests.xcresult"
+DERIVED_DATA:    str                 = "build/DerivedData"
+# the whole output, for what the tail and the summaries leave out
+LOG_FILE:        str                 = "build/xcode-test.log"
+TAIL_LINES:      LineCount           = 60
+SLOWEST:         int                 = 15
+ACTIONS:         tuple[str, ...]     = ("test", "build", "build-for-testing", "test-without-building", "preview",
+                                        "preview-stop")
+PREVIEW:         str                 = "preview"
+PREVIEW_STOP:    str                 = "preview-stop"
+# the simulator a preview runs in: made on first use, left running when the script ends, never touched by a test run
+PREVIEW_DEVICE:  str                 = "FX Preview"
+PREVIEW_TYPE:    str                 = "iPhone 18 Pro"
+# a test run from a worktree gets its own simulator, `FX Test <worktree>`, made on first use, so worktrees' runs never
+# share one (082716); a run deletes it, with its data, when it ends (101820)
+TEST_DEVICE:     str                 = "FX Test "
+TEST_TYPE:       str                 = "iPhone 18 Pro"
+TEST_DEVICE_FAILED: int              = 6
+BUNDLE_ID:       str                 = "au.fjcp.fx-isoscope"
+APP_GLOB:        str                 = "Build/Products/*-iphonesimulator/FXIsoscope.app"
+SCREEN_NAME:     re.Pattern[str]     = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
+PREVIEW_FAILED:  int                 = 5
+# the actions that run tests, and so take a suite and touch the simulators
+TESTING:         frozenset[str]      = frozenset({"test", "test-without-building"})
+# a stuck UI test fails after this many seconds instead of hanging the run
+TEST_ALLOWANCE:  int                 = 120
+# the whole run is killed after this many seconds (a runner that never launches, a simulator gone bad):
+# under the 30 minutes MICA's tool call waits in silence, so a long run still reports
+RUN_TIMEOUT:     int                 = 1740
+# a UI half that takes longer has grown past a fair share of RUN_TIMEOUT: its report says to move a class
+REBALANCE_AFTER: int                 = 1200
+SIMCTL_TIMEOUT:  int                 = 120
+# with the simulator's shared library cache gone, SpringBoard crash-loops, each crash a dialog on the user's screen (5 Dec)
+DYLD_CACHE:      Path                = Path("/Library/Developer/CoreSimulator/Caches/dyld")
+REPAIR:          str                 = "repair it with the `sim-repair` script (backlog item 154028), then run again"
+CACHE_GONE_CODE: int                 = 3
+# the simulators' crash reports land in the Mac's own folder
+CRASH_REPORTS:   Path                = Path.home() / "Library" / "Logs" / "DiagnosticReports"
+SPRINGBOARD:     str                 = "SpringBoard*.ips"
+CRASHED_CODE:    int                 = 125
+TIMED_OUT_CODE:  int                 = 124
+# the message FXIsoscopeTests/HostedScene.swift fails a test with when the hosted app has no window scene (a test checks the two match)
+NO_SCENE:        str                 = "hosted app has no window scene"
+# how often a running xcodebuild is checked for a crash and the deadline
+WATCH_EVERY:     Seconds             = 5.0
+KILL_GRACE:      Seconds             = 10.0
+SAFE_NAME:       re.Pattern[str]     = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_/ .-]*$")
+FAILURE_MARKERS: tuple[str, ...]     = (" error: ", "** BUILD FAILED **", "** TEST FAILED **", "✘", "' failed (")
+WARNING_MARKER:  str                 = " warning: "
+# XCTest: Test Case '-[FXIsoscopeUITests.StatesUITests testFirstRun]' passed (19.078 seconds).
+# in parallel: Test case 'StatesUITests.testFirstRun()' passed on 'Clone 1 of iPhone 18 Pro - …' (4.113 seconds)
+XCTEST_CASE:     re.Pattern[str]     = re.compile(
+    r"Test [Cc]ase '(?:-\[(?:\w+\.)?(\w+) (\w+)\]|(\w+)\.(\w+)\(\))' (?:passed|failed|skipped)"
+    r"(?: on '[^']*')? \((\d+(?:\.\d+)?) seconds\)")
+UNIT_TARGET:     str                 = "FXIsoscopeTests"
+UI_TARGET:       str                 = "FXIsoscopeUITests"
+# the biggest UI classes, about half the UI tests; ui-2 is every other class, so a new one is never missed
+UI_FIRST_HALF:   tuple[str, ...]     = ("WindowListUITests", "AgentUITests", "TranscriptFollowUITests")
+# runs alone on the iPad (it skips itself on the iPhone), so neither half runs it
+IPAD_CLASS:      str                 = "IPadLayoutUITests"
+IPAD_DEVICE:     str                 = "iPad Air 11"
+# the xcode-27 runner image's name for the same iPad
+IPAD_RUNNER_DEVICE: str              = "iPad Air 11-inch (M4)"
+# a GitHub Actions run: the runner is the only build tool, so it skips the build queue; the runs are unsigned
+RUNNER_ENV:      str                 = "GITHUB_ACTIONS"
+RUNNER_ARGS:     tuple[str, ...]     = ("CODE_SIGNING_ALLOWED=NO", "-skipPackagePluginValidation")
+# the whole UI suite outlives the tool call's 30-minute wait, so these are refused
+WHOLE_SUITES:    tuple[str, ...]     = ("ui", "all")
+WHOLE_REFUSAL:   str                 = "the UI suite runs in two halves: `ui-1`, then `ui-2`"
+# the ways-of-working release's build queue, an executable on PATH; a build takes a heavy slot (size 2), a test run a light one (size 1)
+BUILD_QUEUE:     str                 = "build-queue"
+HEAVY:           int                 = 2
+LIGHT:           int                 = 1
+# builds take the heavy slot; every test run takes one light slot, even when it builds first (070616)
+BUILD_ACTIONS:   tuple[str, ...]     = ("build", "build-for-testing", PREVIEW)
+PRIORITIES:      tuple[str, ...]     = ("immediate", "top", "high", "medium", "low", "none")
+# one simulator run at a time on the Mac: runs of every worktree share the simulators and load the Mac (a load average of
+# 700-880 with two runs, 150927). A fixed path, because each agent's TMPDIR differs.
+SIMULATOR_LOCK:  Path                = Path("/tmp/fx-isoscope-simulator.lock")
+LOCK_POLL:       float               = 5.0
+# one item, or every item a build covers (the queue board lists them all), or none
+ITEM_ID:         re.Pattern[str]     = re.compile(r"\d{6}(?:,\d{6})*|none")
+# set in the copy of this script that `build-queue run` starts: that copy holds the slot
+IN_SLOT:         str                 = "XCODE_TEST_IN_SLOT"
+# under MICA the group's KILL comes 3 s after its TERM
+QUEUE_STOP_GRACE: int                = 2
+STOP_SIGNALS:    tuple[signal.Signals, ...] = (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)
+QUEUE_ERR_CODE:  int                 = 4
+NO_ITEM_CODE:    int                 = 2
+
+
+@dataclass(frozen=True)
+class Suite:
+    targets: tuple[str, ...]
+    skips:   tuple[str, ...] = ()
+    half:    bool            = False
+    # the simulator a suite that needs its own runs on: here, and on the runner image (which names it differently)
+    device:        str | None = None
+    runner_device: str | None = None
+
+
+SUITES: dict[str, Suite] = {
+    "unit": Suite(targets=(UNIT_TARGET,)),
+    "ui-1": Suite(targets=tuple(f"{UI_TARGET}/{name}" for name in UI_FIRST_HALF), half=True),
+    "ui-2": Suite(targets=(UI_TARGET,), skips=tuple(f"{UI_TARGET}/{name}" for name in (*UI_FIRST_HALF, IPAD_CLASS)),
+                  half=True),
+    "ipad": Suite(targets=(f"{UI_TARGET}/{IPAD_CLASS}",), device=IPAD_DEVICE,
+                  runner_device=IPAD_RUNNER_DEVICE),
+}
+DEFAULT_SUITE: str = "unit"
+
+
+def main() -> int:
+    run = XcodeRun.from_argv(sys.argv[1:])
+    if not (run.root / "project.yml").is_file():
+        print(f"error: no project.yml in {run.root}")
+        return 2
+    if run.on_github:
+        if refusal := run.github_refusal():
+            print(f"refused: {refusal}")
+            return REFUSED_EXIT
+        return GitHubRun.from_root(run.root, run.suite or DEFAULT_SUITE, run.targets[0] if run.suite is None else "").execute()
+    if not (scopekit := run.root.parent / SCOPEKIT).is_dir():
+        print(f"error: no {SCOPEKIT} beside the checkout ({scopekit}), which project.yml reaches by ../{SCOPEKIT}; "
+              f"for a worktree, link it: {WORKTREES}/{SCOPEKIT} -> ../../{SCOPEKIT}; nothing was built")
+        return 2
+    if run.action == PREVIEW_STOP:
+        return stop_preview()
+    if run.item is None and not run.runner:
+        print("error: name the backlog item the run is for (`item`: its 6-digit id, a comma-separated list, or "
+              "`none`), so the build tool can queue it; nothing was built")
+        return NO_ITEM_CODE
+    if IN_SLOT not in os.environ and not run.runner:
+        return through_build_queue(run)
+    if (queued := queued_since()) is not None:
+        print(f"waited {max(0, round(time.time() - queued))} s for the build slot (it counts against the tool call's "
+              f"{RUN_TIMEOUT // 60} min)")
+    for signum in STOP_SIGNALS:
+        signal.signal(signum, stop)
+    if not (run.root / PROJECT).is_dir() and (code := generate_project(run.root)) != 0:
+        return code
+    return run.execute()
+
+
+def stop(signum: int, _frame: object) -> None:
+    """
+    A kill becomes an exit, so xcodebuild is killed with us and the simulators are still shut down.
+
+    Later signals are ignored: MICA TERMs the whole group, and a second exit would cut off the shutdown.
+    """
+    for ignored in STOP_SIGNALS:
+        signal.signal(ignored, signal.SIG_IGN)
+    raise SystemExit(128 + signum)
+
+
+def queued_since() -> float | None:
+    """
+    When the first copy of the script began (the marker's value), or None outside a queued run.
+    """
+    try:
+        return float(os.environ[IN_SLOT])
+    except (KeyError, ValueError):
+        return None
+
+
+def no_scene_failure(code: int, log: str) -> bool:
+    """
+    True when a test run failed because the hosted app had no window scene (not a crash, not a timeout).
+    """
+    return code not in (0, CRASHED_CODE, TIMED_OUT_CODE) and NO_SCENE in log
+
+
+def rerun_for_no_scene(code: int, log: str, took: Seconds, left: Seconds) -> bool:
+    """
+    True when a no-scene failure is worth one rerun on a fresh simulator: `left` seconds hold another run as long as
+    the first (`took`).
+    """
+    return no_scene_failure(code, log) and left >= took
+
+
+def run_deadline(started: Seconds) -> Seconds:
+    """
+    The monotonic time the tool call's limit comes, for a run that started at `started` (monotonic): a wait for the
+    slot counts against it.
+    """
+    began = queued_since() or time.time()
+    return started + (began + RUN_TIMEOUT - time.time())
+
+
+def queue_argv(run: XcodeRun, queue: str) -> list[str]:
+    """
+    The `build-queue run` command line for `run`. The priority is passed only when the caller gave one; otherwise the
+    build queue takes the item's own priority from the backlog.
+    """
+    priority = ["--priority", run.priority] if run.priority else []
+    size = HEAVY if run.action in BUILD_ACTIONS else LIGHT
+    return [queue, "--command", "run", "--item", str(run.item),
+            "--size", str(size), *priority, "--minutes", str(RUN_TIMEOUT // 60 + 1),
+            "--run", run.label, "--",
+            sys.executable, "-E", "-s", str(Path(__file__).resolve()), *sys.argv[1:]]
+
+
+def through_build_queue(run: XcodeRun) -> int:
+    """
+    Only the build tool builds: run this script again inside `build-queue run`, which waits for its slot, passes
+    the output and exit code through, and frees the slot when the run ends.
+    """
+    if (queue := shutil.which(BUILD_QUEUE)) is None:
+        print(f"error: the build queue (`{BUILD_QUEUE}`) is not on PATH, so the run cannot be queued; "
+              f"nothing was built")
+        return QUEUE_ERR_CODE
+    for signum in STOP_SIGNALS:
+        signal.signal(signum, stop)
+    # build-queue finds the macrospace and the caller's address from these; MICA sets them for every script
+    env  = {**os.environ, IN_SLOT: str(time.time()),
+            "MICA_MICROSPACE_ROOT": os.environ.get("MICA_MICROSPACE_ROOT") or str(WORKSPACE_ROOT)}
+    argv = queue_argv(run, queue)
+    proc = subprocess.Popen(argv, cwd=WORKSPACE_ROOT, env=env)
+    try:
+        code = proc.wait()
+        # killed by a signal, a code the shell would show as 128 + n
+        return 128 - code if code < 0 else code
+    finally:
+        # a kill of this script ends the run inside the tool, which frees the slot
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=QUEUE_STOP_GRACE)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+def generate_project(root: Path) -> int:
+    proc = subprocess.run(["scripts/make-project", "--no-open"], cwd=root,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+    print(proc.stdout)
+    return proc.returncode
+
+
+@dataclass
+class XcodeRun:
+    action:   str
+    targets:  tuple[str, ...]
+    device:   str
+    # a preview's FX_DEMO_SCREEN
+    screen:   str | None       = None
+    parallel: int | None       = None
+    skips:    tuple[str, ...]  = ()
+    # the UI half this run is, for the rebalance line
+    half:     str | None       = None
+    # the suite's name (unit, ui-1, ui-2), for the claim's label; None for --only
+    suite:    str | None       = None
+    # None when no item was given: main refuses the run
+    item:     ItemID | None    = None
+    priority: Priority | None  = None
+    # a GitHub Actions run: no build queue, unsigned
+    runner:   bool             = False
+    # a test run goes to GitHub only when `local` is false; true (the default until the switch to the public repo) is the old path, in a build-queue slot on this Mac
+    local:    bool             = False
+    # --device or --parallel was given, which only a local run can honour
+    tuned:    bool             = False
+    # the checkout built: the main one, or a worktree's
+    root:     Path             = field(default_factory=lambda: WORKSPACE_ROOT)
+    # how long the last xcodebuild took, for the no-scene rerun's time check
+    took:     Seconds          = field(default=0.0, init=False)
+
+    @property
+    def label(self) -> str:
+        """
+        The short command label the build tool records beside the item (it cuts it at 80 characters).
+        """
+        return " ".join(["xcode-test", self.action, *filter(None, [self.screen or self.suite or ",".join(self.targets)])])
+
+    @classmethod
+    def from_argv(cls, argv: list[str]) -> Self:
+        parser = argparse.ArgumentParser(description="build or test fx-isoscope on the simulator")
+        parser.add_argument("--action",   default="test", choices=ACTIONS)
+        # ui and all are accepted only to be refused with the halves named
+        parser.add_argument("--suite",    default=None, choices=[*SUITES, *WHOLE_SUITES])
+        parser.add_argument("--only",     default=None)
+        parser.add_argument("--parallel", default=None)
+        parser.add_argument("--device",   default=None)
+        parser.add_argument("--screen",   default=None)
+        parser.add_argument("--item",     default=None)
+        parser.add_argument("--priority", default=None, choices=PRIORITIES)
+        parser.add_argument("--worktree", default=None)
+        parser.add_argument("--runner",   action="store_true")
+        parser.add_argument("--local",    default="true", choices=["true", "false"])
+        args = parser.parse_args(argv)
+        if args.runner and os.environ.get(RUNNER_ENV) != "true":
+            parser.error(f"--runner is for GitHub Actions only ({RUNNER_ENV} is not true): a local run goes through the build queue")
+        if args.runner and args.worktree:
+            parser.error("--runner builds the checkout it runs in: give no --worktree")
+        root = WORKSPACE_ROOT
+        if args.worktree is not None:
+            if not WORKTREE_NAME.match(args.worktree):
+                parser.error("--worktree is an extra engineer's worktree, by name: engineer-2, …, or an item's, bli-093928-engineer")
+            if (found := worktree_root(args.worktree)) is None:
+                parser.error(f"--worktree {args.worktree}: no git worktree of this repo at {WORKTREES}/{args.worktree}/")
+            root = found
+        if args.item is not None and not ITEM_ID.fullmatch(args.item):
+            parser.error("--item is a backlog item's 6-digit id, several comma separated with no spaces, or none")
+        item = args.item
+        for name, value in (("--only", args.only), ("--device", args.device)):
+            if value and not SAFE_NAME.match(value):
+                parser.error(f"{name} must be a plain name, not another flag")
+        if (args.only or args.suite or args.parallel) and args.action not in TESTING:
+            parser.error("--suite, --only and --parallel apply to the actions that run tests")
+        if args.action == PREVIEW and not (args.screen and SCREEN_NAME.match(args.screen)):
+            parser.error("--screen is required for preview: an FX_DEMO_SCREEN value, a plain name")
+        if args.screen and args.action != PREVIEW:
+            parser.error("--screen applies to the preview action")
+        if args.device and args.device == PREVIEW_DEVICE:
+            parser.error(f"--device {PREVIEW_DEVICE} is the preview's simulator, which no test run touches")
+        if args.suite in WHOLE_SUITES:
+            parser.error(WHOLE_REFUSAL)
+        if args.only and args.suite:
+            parser.error("--only names its own tests: give it or --suite, not both")
+        if args.parallel and not (args.parallel.isdigit() and 1 <= int(args.parallel) <= 8):
+            parser.error("--parallel must be a number of simulators from 1 to 8")
+        suite_device = None
+        if args.suite in SUITES:
+            named = SUITES[args.suite]
+            suite_device = (named.runner_device if args.runner else named.device)
+            if suite_device and args.device:
+                parser.error(f"--suite {args.suite} runs on {suite_device}: give no --device")
+        device   = args.device or suite_device or (f"{TEST_DEVICE}{args.worktree}" if args.worktree and args.action in TESTING
+                                                    else DEFAULT_DEVICE)
+        parallel = int(args.parallel) if args.parallel else None
+        local    = args.local == "true"
+        tuned    = bool(args.device or args.parallel)
+        if args.action == PREVIEW:
+            return cls(action=args.action, targets=(), device=PREVIEW_DEVICE, screen=args.screen, item=item, priority=args.priority,
+                       root=root)
+        if args.action not in TESTING:
+            return cls(action=args.action, targets=(), device=device, item=item, priority=args.priority, root=root)
+        if args.only:
+            return cls(action=args.action, targets=(args.only,), device=device, parallel=parallel, item=item, priority=args.priority,
+                       root=root, runner=args.runner, local=local, tuned=tuned)
+        name  = args.suite or DEFAULT_SUITE
+        suite = SUITES[name]
+        return cls(action=args.action, targets=suite.targets, skips=suite.skips, device=device, parallel=parallel,
+                   half=name if suite.half else None, suite=name, item=item, priority=args.priority, root=root,
+                   runner=args.runner, local=local, tuned=tuned)
+
+    @property
+    def testing(self) -> bool:
+        return self.action in TESTING
+
+    @property
+    def on_github(self) -> bool:
+        return self.action == "test" and not (self.local or self.runner)
+
+    def github_refusal(self) -> str | None:
+        if self.tuned:
+            return "the GitHub run takes the suite's own simulator and runs one at a time: for --device or --parallel leave local true"
+        return None
+
+    def to_argv(self) -> list[str]:
+        testing = self.testing
+        return ["xcodebuild", "build" if self.action == PREVIEW else self.action,
+                "-project",         PROJECT,
+                "-scheme",          SCHEME,
+                "-destination",     f"platform=iOS Simulator,name={self.device}",
+                "-derivedDataPath", DERIVED_DATA,
+                *(["-resultBundlePath", RESULT_BUNDLE] if testing else []),
+                *(["-test-timeouts-enabled", "YES",
+                   "-default-test-execution-time-allowance", str(TEST_ALLOWANCE)] if testing else []),
+                # after a failure its sysdiagnose timed out at 600 s, so one failing run took 15 min
+                *(["-collect-test-diagnostics", "never"] if testing else []),
+                *(["-parallel-testing-enabled", "YES",
+                   "-parallel-testing-worker-count", str(self.parallel)] if testing and self.parallel else []),
+                *(f"-only-testing:{target}" for target in self.targets),
+                *(f"-skip-testing:{skip}" for skip in self.skips),
+                *(RUNNER_ARGS if self.runner else ())]
+
+    def execute(self) -> int:
+        if self.testing:
+            with simulator_lock():
+                return self.execute_locked()
+        return self.execute_locked()
+
+    def execute_locked(self) -> int:
+        if self.action == PREVIEW:
+            return self.preview()
+        if not self.testing:
+            return self.run_xcodebuild()
+        if not self.runner and not dyld_cache_present():
+            print(f"error: the simulator's shared library cache is gone ({DYLD_CACHE}/ is empty), so SpringBoard "
+                  f"would crash again and again; no simulator was booted: {REPAIR}")
+            return CACHE_GONE_CODE
+        # from before the boot, so a crash while it boots counts too
+        watch = CrashWatch.from_now()
+        # each booted simulator keeps ~80 iOS processes runnable: one left on for hours took the load to 245
+        if self.device.startswith(TEST_DEVICE) and device_udid(self.device, TEST_TYPE) is None:
+            print(f"error: could not make the simulator {self.device} ({TEST_TYPE}); nothing was run")
+            return TEST_DEVICE_FAILED
+        silence_posterboard(self.device)
+        try:
+            code = self.run_xcodebuild(watch)
+            log = (self.root / LOG_FILE).read_text(encoding="utf-8", errors="replace")
+            if no_scene_failure(code, log):
+                left = run_deadline(time.monotonic()) - time.monotonic()
+                if not rerun_for_no_scene(code, log, self.took, left):
+                    print("no retry: not enough time left")
+                    return code
+                print(f"retrying once on a fresh simulator: the hosted app had no window scene (device {self.device})")
+                shut_down(self.device, self.parallel)
+                silence_posterboard(self.device)
+                return self.run_xcodebuild(CrashWatch.from_now())
+            return code
+        finally:
+            shut_down(self.device, self.parallel)
+            delete_test_device(self.device)
+
+    def preview(self) -> int:
+        """
+        Build, then install and launch in FX Preview and leave it booted: the one run that keeps a simulator up.
+        """
+        if not dyld_cache_present():
+            print(f"error: the simulator's shared library cache is gone ({DYLD_CACHE}/ is empty), so SpringBoard "
+                  f"would crash again and again; no simulator was booted: {REPAIR}")
+            return CACHE_GONE_CODE
+        if (udid := preview_udid()) is None:
+            print(f"error: could not make the simulator {PREVIEW_DEVICE} ({PREVIEW_TYPE}); nothing was built")
+            return PREVIEW_FAILED
+        if (code := self.run_xcodebuild()) != 0:
+            return code
+        apps = sorted((self.root / DERIVED_DATA).glob(APP_GLOB))
+        if not apps:
+            print(f"error: the build left no app at {DERIVED_DATA}/{APP_GLOB}")
+            return PREVIEW_FAILED
+        return launch_preview(udid, apps[0], self.screen or "")
+
+    def run_xcodebuild(self, watch: CrashWatch | None = None) -> int:
+        # a failed run still leaves its result bundle, and the next run refuses to overwrite it
+        shutil.rmtree(self.root / RESULT_BUNDLE, ignore_errors=True)
+        started = time.monotonic()
+        output, code = run_watched(self.to_argv(), self.root, run_deadline(started), watch)
+        log = self.root / LOG_FILE
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text(output, encoding="utf-8")
+        self.took = time.monotonic() - started
+        print(Report(argv=self.to_argv(), code=code, output=output, elapsed=self.took, half=self.half).to_text())
+        return code
+
+
+def worktree_root(name: str) -> Path | None:
+    """
+    The worktree's checkout when git lists it as a worktree of this repo at worktrees/<name>/, else None.
+    """
+    path = WORKSPACE_ROOT / WORKTREES / name
+    if path.is_symlink():
+        return None
+    proc = subprocess.run(["git", "worktree", "list", "--porcelain"], cwd=WORKSPACE_ROOT, capture_output=True,
+                          text=True, errors="replace")
+    if proc.returncode != 0:
+        return None
+    listed = {Path(line.removeprefix("worktree ")).resolve()
+              for line in proc.stdout.splitlines() if line.startswith("worktree ")}
+    return path if path.resolve() in listed else None
+
+
+def preview_udid() -> UDID | None:
+    return device_udid(PREVIEW_DEVICE, PREVIEW_TYPE)
+
+
+def device_udid(device: str, device_type: str) -> UDID | None:
+    """
+    The simulator's UDID by name, made with simctl create on first use.
+    """
+    for udid, name in all_devices().items():
+        if name == device:
+            return udid
+    code, out = simctl_checked("create", device, device_type)
+    # simctl says "No runtime specified, using ..." on stderr; the UDID is the last line
+    lines = out.strip().splitlines()
+    return lines[-1].strip() if code == 0 and lines else None
+
+
+def launch_preview(udid: UDID, app: Path, screen: str) -> int:
+    """
+    Boot (if down), install over any earlier build, launch in demo mode on the screen, open the Simulator window.
+    A relaunch replaces the running app; the simulator stays up when this script ends.
+    """
+    if udid not in booted():
+        simctl("boot", udid)
+        simctl("bootstatus", udid, "-b")
+    silence_posterboard(PREVIEW_DEVICE)
+    env = {**os.environ, "SIMCTL_CHILD_FX_DEMO": "1", "SIMCTL_CHILD_FX_DEMO_SCREEN": screen}
+    steps: list[tuple[str, ...]] = [("install", udid, str(app)),
+                                    ("launch", "--terminate-running-process", udid, BUNDLE_ID)]
+    for step in steps:
+        code, out = simctl_checked(*step, env=env)
+        if code != 0:
+            print(f"error: simctl {step[0]} failed (exit {code}): {' '.join(out.split())}")
+            return PREVIEW_FAILED
+    subprocess.run(["open", "-a", "Simulator", "--args", "-CurrentDeviceUDID", udid], capture_output=True)
+    print(f"preview open: {BUNDLE_ID} on the screen {screen}, in the simulator {PREVIEW_DEVICE} ({udid}); it keeps "
+          f"running until `preview-stop` or the next preview")
+    return 0
+
+
+def stop_preview() -> int:
+    """
+    Shut FX Preview down, and nothing else.
+    """
+    ours = [udid for udid, name in booted().items() if name == PREVIEW_DEVICE]
+    for udid in ours:
+        simctl("shutdown", udid)
+    print(f"preview stopped: {PREVIEW_DEVICE} shut down" if ours else f"no preview open: {PREVIEW_DEVICE} is not booted")
+    return 0
+
+
+def dyld_cache_present() -> bool:
+    try:
+        return any(DYLD_CACHE.iterdir())
+    except OSError:
+        return False
+
+
+def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatch | None) -> tuple[str, int]:
+    """
+    Run xcodebuild to its end, unless a SpringBoard crash or the deadline comes first: either kills it.
+    """
+    # in this script's process group, never a session of its own: MICA ends the group when it ends the script
+    proc = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                            errors="replace")
+    try:
+        while True:
+            try:
+                # a communicate() that times out keeps what it has read for the next
+                output, _ = proc.communicate(timeout=WATCH_EVERY)
+                return output, proc.returncode
+            except subprocess.TimeoutExpired:
+                pass
+            if watch and (crash := watch.first_crash()):
+                return killed(proc, f"error: SpringBoard crashed in the simulator ({crash.name}), so the run was "
+                                    f"stopped at its first crash; the shared library cache may be gone: {REPAIR}",
+                              CRASHED_CODE)
+            if time.monotonic() >= deadline:
+                return killed(proc, f"error: xcodebuild timed out after {RUN_TIMEOUT // 60} min and was killed",
+                              TIMED_OUT_CODE)
+    finally:
+        # a kill of this script (SIGTERM, SIGINT, SIGHUP) takes the build with it
+        if proc.poll() is None:
+            # MICA KILLs this script's process group 3 s after its TERM (spawn.rs's KILL_GRACE), xcodebuild's children
+            # included, but not the simulators, which launchd runs: so no grace for xcodebuild, and the shutdown that
+            # follows gets the time
+            proc.kill()
+            proc.wait()
+
+
+def killed(proc: subprocess.Popen[str], why: str, code: int) -> tuple[str, int]:
+    proc.kill()
+    try:
+        output, _ = proc.communicate(timeout=KILL_GRACE)
+    except subprocess.TimeoutExpired as gone:
+        # a child of xcodebuild (a compiler, the build service, a test runner) can hold the pipe open past the kill
+        output = as_text(gone.stdout)
+    proc.wait()
+    return f"{output}\n{why}", code
+
+
+def as_text(data: str | bytes | None) -> str:
+    match data:
+        case bytes(): return data.decode("utf-8", errors="replace")
+        case str():   return data
+        case _:       return ""
+
+
+@dataclass(frozen=True)
+class CrashWatch:
+    """
+    SpringBoard's crash reports written since the run began.
+    """
+    folder: Path
+    since:  float
+
+    @classmethod
+    def from_now(cls) -> Self:
+        return cls(folder=CRASH_REPORTS, since=time.time())
+
+    def first_crash(self) -> Path | None:
+        return next((report for report in sorted(self.folder.glob(SPRINGBOARD)) if modified(report) >= self.since),
+                    None)
+
+
+def modified(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+@contextlib.contextmanager
+def simulator_lock() -> Iterator[None]:
+    """
+    Hold the Mac-wide simulator lock, waiting for another run's end; the lock goes with the process, so a killed run
+    never leaves it held.
+    """
+    with open(SIMULATOR_LOCK, "a") as handle:
+        # the clock is read only when it has to wait: a run's own timing reads it, and so do its tests' fakes
+        waited = 0.0
+        noted = False
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                if not noted:
+                    waited = time.monotonic()
+                    print("waiting for another simulator run to end (one at a time on this Mac; the wait counts against the tool call's limit)", flush=True)
+                    noted = True
+                time.sleep(LOCK_POLL)
+        if noted:
+            print(f"waited {round(time.monotonic() - waited)} s for the simulator", flush=True)
+        yield
+
+
+def booted() -> dict[UDID, str]:
+    try:
+        listing = json.loads(simctl("list", "devices", "booted", "--json") or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return {device["udid"]: device["name"] for devices in listing.get("devices", {}).values() for device in devices}
+
+
+def silence_posterboard(destination: str) -> None:
+    """
+    The simulator's PosterBoard crash-loops (macOS crash dialogs, a PosterBoard-*.ips per crash) when the runtime has
+    no default wallpaper, and an erased or new simulator brings it back. Disabling its launchd job in the
+    destination persists across boots. The destination is booted (and left booted for xcodebuild) so the check works;
+    the run's `finally` shuts it down.
+    """
+    for udid, name in all_devices().items():
+        if name != destination:
+            continue
+        if udid not in booted():
+            simctl("boot", udid)
+            simctl("bootstatus", udid)
+        if 'com.apple.PosterBoard" => disabled' in simctl("spawn", udid, "launchctl", "print-disabled", "system"):
+            continue
+        simctl("spawn", udid, "launchctl", "disable", "system/com.apple.PosterBoard")
+        simctl("spawn", udid, "launchctl", "bootout", "system/com.apple.PosterBoard")
+        print(f"PosterBoard disabled in {destination}")
+
+
+def all_devices() -> dict[UDID, str]:
+    try:
+        listing = json.loads(simctl("list", "devices", "available", "--json") or "{}")
+    except json.JSONDecodeError:
+        return {}
+    return {device["udid"]: device["name"] for devices in listing.get("devices", {}).values() for device in devices}
+
+
+def shut_down(destination: str, parallel: int | None) -> None:
+    """
+    Shut down the destination, found by name, and nothing else: another run's simulator stays up (082716). A run
+    with `parallel` also shuts down its clones, which live in the `testing` device set.
+    """
+    ours = {udid: name for udid, name in booted().items() if name == destination}
+    for udid in ours:
+        simctl("shutdown", udid)
+    if parallel:
+        simctl("--set", "testing", "shutdown", "all")
+    print(f"simulators shut down: {', '.join(sorted(ours.values())) or 'none booted'}")
+
+
+def delete_test_device(destination: str) -> None:
+    """
+    Delete a worktree's own simulator, `FX Test <worktree>`, once its run has ended and it is shut down: each keeps
+    gigabytes of data, and nothing else removes it (101820). Any other device is left alone. The next run makes it
+    again on first use.
+    """
+    if not destination.startswith(TEST_DEVICE):
+        return
+    gone = [udid for udid, name in all_devices().items() if name == destination]
+    if not gone:
+        print(f"no simulator to delete: {destination}")
+    for udid in gone:
+        code, out = simctl_checked("delete", udid)
+        print(f"simulator deleted: {destination}" if code == 0
+              else f"simulator not deleted: {destination}: {' '.join(out.split())}")
+
+
+def simctl_checked(*args: str, env: dict[str, str] | None = None) -> tuple[int, str]:
+    """
+    simctl's exit code and output, for the steps whose failure must be said.
+    """
+    try:
+        proc = subprocess.run(["xcrun", "simctl", *args], capture_output=True, text=True, errors="replace",
+                              timeout=SIMCTL_TIMEOUT, env=env)
+    except subprocess.TimeoutExpired:
+        return TIMED_OUT_CODE, f"no answer within {SIMCTL_TIMEOUT} s"
+    return proc.returncode, proc.stdout + proc.stderr
+
+
+def simctl(*args: str) -> str:
+    try:
+        proc = subprocess.run(["xcrun", "simctl", *args], capture_output=True, text=True, errors="replace",
+                              timeout=SIMCTL_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        return ""
+    return proc.stdout if proc.returncode == 0 else ""
+
+
+@dataclass
+class TestTime:
+    suite:   str
+    test:    TestName
+    seconds: Seconds
+
+
+@dataclass
+class Report:
+    argv:    list[str]
+    code:    int
+    output:  str
+    elapsed: Seconds
+    half:    str | None = None
+
+    def to_text(self) -> str:
+        lines = self.output.splitlines()
+        # the harness truncates long results from the end, and test summaries come last
+        parts = [f"$ {' '.join(self.argv)}", f"exit code: {self.code}", f"wall clock: {minutes(self.elapsed)}",
+                 f"full log: {LOG_FILE}"]
+        # a failure deep in a long run must name itself even when the tail scrolls past it
+        if failures := [line for line in lines if any(marker in line for marker in FAILURE_MARKERS)]:
+            parts += [f"failures ({len(failures)}):", *failures, ""]
+        # every warning is a finding (AGENTS.md); xcodebuild repeats them, so show each once
+        if warnings := list(dict.fromkeys(line for line in lines if WARNING_MARKER in line)):
+            parts += [f"warnings ({len(warnings)}):", *warnings, ""]
+        parts += timings(lines)
+        if len(lines) > TAIL_LINES:
+            parts.append(f"(showing the last {TAIL_LINES} of {len(lines)} lines)")
+        parts += lines[-TAIL_LINES:]
+        if rebalance := self.rebalance_line():
+            parts.append(rebalance)
+        return "\n".join(parts)
+
+    def rebalance_line(self) -> str | None:
+        if self.half is None or self.elapsed <= REBALANCE_AFTER:
+            return None
+        return f"{self.half} took {math.ceil(self.elapsed / 60)} min: move a class between the halves (UI_FIRST_HALF)"
+
+
+def timings(lines: list[str]) -> list[str]:
+    """
+    The UI tests' times (XCTest's lines; the unit tests take milliseconds): per class, then the slowest.
+    """
+    times = [TestTime(match[1] or match[3], match[2] or match[4], float(match[5]))
+             for line in lines if (match := XCTEST_CASE.search(line))]
+    if not times:
+        return []
+    by_suite: dict[str, list[TestTime]] = {}
+    for time_ in times:
+        by_suite.setdefault(time_.suite, []).append(time_)
+    total = sum(time_.seconds for time_ in times)
+    return [f"test times: {len(times)} UI tests, {minutes(total)} in all",
+            *(f"  {suite}: {len(group)} tests, {minutes(sum(t.seconds for t in group))}"
+              for suite, group in sorted(by_suite.items(), key=lambda item: -sum(t.seconds for t in item[1]))),
+            f"slowest {min(SLOWEST, len(times))}:",
+            *(f"  {t.seconds:6.1f}s  {t.suite}.{t.test}" for t in sorted(times, key=lambda t: -t.seconds)[:SLOWEST]),
+            ""]
+
+
+def minutes(seconds: Seconds) -> str:
+    whole = round(seconds)
+    return f"{whole // 60}m {whole % 60:02d}s" if whole >= 60 else f"{seconds:.1f}s"
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,9 @@
+{
+  "format": "fx-agent",
+  "version": 1,
+  "stamp": "2026-12-18-032640+0800",
+  "name": "bli-174141-engineer",
+  "role": "coding",
+  "starter": "isos/queue-tool",
+  "started": "2026-12-18T03:26:40+08:00"
+}

@@ -1,0 +1,30 @@
+format  = "fx-microspace-config"
+version = 2
+
+[toolbox]
+rules = [
+    # Allow read-write access to fx-isoscope's own source and build dirs
+    # (the shipped defaults cover .microspace/, docs/, README.md, .gitignore and tmp/)
+    { action = "allow", op = "files-*",     path = "$/FXIsoscope/"           },
+    { action = "allow", op = "files-*",     path = "$/FXIsoscope.xcodeproj/" },
+    { action = "allow", op = "files-*",     path = "$/FXIsoscopeTests/"      },
+    { action = "allow", op = "files-*",     path = "$/FXIsoscopeUITests/"    },
+    { action = "allow", op = "files-*",     path = "$/project.yml"           },
+    { action = "allow", op = "files-*",     path = "$/scripts/"              },
+    { action = "allow", op = "files-*",     path = "$/Support/"              },
+
+
+    # SPECIAL TEMP DIRS: the Apple toolchain's module cache and scratch db live here,
+    # and no env var can redirect them
+    # (095542 finding 6: both folders are the Mac's, shared by every process of the user, so this
+    # agent can read and write what others leave there; kept because Xcode and SwiftPM need them,
+    # and $/tmp/ cannot serve: the toolchain picks these paths itself. isos allows no $/.build/:
+    # its builds run on the host through xcode-test, into build/, not in the sandbox)
+    { action = "allow", op = "files-*",     path = "${DARWIN_USER_TEMP_DIR}/"  },
+    { action = "allow", op = "files-*",     path = "${DARWIN_USER_CACHE_DIR}/" },
+]
+
+[mail]
+# This microspace's mail, in .microspace/mail/: set up by `fx-macromail init` or `migrate`, and read by the mover at each start and restart.
+# The address other microspaces send to: lowercase letters and digits only.
+address = "isos"

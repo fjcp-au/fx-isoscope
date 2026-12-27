@@ -1,0 +1,45 @@
+#!/bin/zsh
+# Generate FXIsoscope.xcodeproj from project.yml (XcodeGen), then open it in Xcode to
+# build and run on the phone. The project is not committed: rerun this after pulling.
+# Needs XcodeGen (brew install xcodegen), full Xcode 26+, and fx-scopekit checked out
+# beside this repo (its shared package is a sibling path).
+# Usage: scripts/make-project [--no-open]
+set -euo pipefail
+
+cd "${0:A:h}/.."
+
+if ! command -v xcodegen >/dev/null; then
+  echo "xcodegen not found: brew install xcodegen" >&2
+  exit 1
+fi
+
+if [[ ! -f ../fx-scopekit/Package.swift ]]; then
+  echo "fx-scopekit not found beside this repo" >&2
+  exit 1
+fi
+
+# The signing team comes from FX_DEVELOPMENT_TEAM, else from `team = "..."` in
+# .microspace/install.local.toml (git ignores it; looked for in the microspace's root, then
+# here). Never guess from the keychain: its first certificate may belong to another team,
+# and that team would claim the bundle ID.
+if [[ -z "${FX_DEVELOPMENT_TEAM:-}" ]]; then
+  for dir in "${MICA_MICROSPACE_ROOT:-.}" .; do
+    file="$dir/.microspace/install.local.toml"
+    if [[ -f "$file" ]]; then
+      FX_DEVELOPMENT_TEAM="$(sed -n 's/^team *= *"\(.*\)".*/\1/p' "$file" | head -1)"
+      [[ -n "$FX_DEVELOPMENT_TEAM" ]] && break
+    fi
+  done
+fi
+if [[ -z "${FX_DEVELOPMENT_TEAM:-}" && "${GITHUB_ACTIONS:-}" == "true" ]]; then
+  # GitHub's runs build and test unsigned on the simulator: no team needed
+  FX_DEVELOPMENT_TEAM=""
+elif [[ -z "${FX_DEVELOPMENT_TEAM:-}" ]]; then
+  echo "no signing team: set FX_DEVELOPMENT_TEAM, or team in .microspace/install.local.toml" >&2
+  exit 1
+fi
+export FX_DEVELOPMENT_TEAM
+
+xcodegen generate --spec project.yml
+echo "generated FXIsoscope.xcodeproj (team ${FX_DEVELOPMENT_TEAM})"
+[[ "${1:-}" == "--no-open" ]] || open FXIsoscope.xcodeproj

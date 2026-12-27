@@ -1,0 +1,1433 @@
+"""
+Tests for the xcode-test reported script (.microspace/reported-scripts/xcode-test.py, or XCODE_TEST_SCRIPT).
+"""
+
+import importlib.util
+import itertools
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+from pathlib         import Path
+from types           import ModuleType
+from typing          import Any, Self
+
+import pytest
+
+SCRIPT: Path = Path(os.environ.get("XCODE_TEST_SCRIPT")
+                    or Path(__file__).resolve().parents[2] / ".microspace" / "reported-scripts" / "xcode-test.py")
+
+UI_LOG: str = """\
+Test Case '-[FXIsoscopeUITests.StatesUITests testFirstRun]' started.
+Test Case '-[FXIsoscopeUITests.StatesUITests testFirstRun]' passed (19.078 seconds).
+Test Case '-[FXIsoscopeUITests.TreeUITests testDrill]' passed (7.500 seconds).
+Test Case '-[FXIsoscopeUITests.TreeUITests testBack]' failed (61.250 seconds).
+Test Case '-[FXIsoscopeUITests.IPadLayoutUITests testSplit]' skipped (0.100 seconds).
+✔ Test aHelloSaysWhetherItsAnonymous() passed after 0.001 seconds.
+2026-11-09 18:01:10.955 appintentsmetadataprocessor[1:2] warning: Metadata extraction skipped
+2026-11-09 18:01:10.955 appintentsmetadataprocessor[1:2] warning: Metadata extraction skipped
+** TEST SUCCEEDED **
+"""
+
+
+@pytest.fixture
+def script(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> ModuleType:
+    spec = importlib.util.spec_from_file_location("xcode_test", SCRIPT)
+    assert spec and spec.loader
+    module = importlib.util.module_from_spec(spec)
+    # dataclasses look their module up while the class is made
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    # a test run never takes the Mac's real simulator lock (another run may hold it)
+    monkeypatch.setattr(module, "SIMULATOR_LOCK", tmp_path_factory.mktemp("lock") / "simulator.lock")
+    return module
+
+
+class FakeSimctl:
+    """
+    `xcrun simctl`, with booted devices that `shutdown` turns off and `boot_on_run` turns on.
+    """
+
+    def __init__(self, booted: dict[str, str]) -> None:
+        self.booted = dict(booted)
+        self.calls: list[tuple[str, ...]] = []
+
+    def __call__(self, *args: str) -> str:
+        self.calls.append(args)
+        match args:
+            case ("list", "devices", "booted", "--json"):
+                return json.dumps({"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
+                    {"udid": udid, "name": name, "state": "Booted"} for udid, name in self.booted.items()]}})
+            case ("shutdown", udid):
+                self.booted.pop(udid, None)
+        return ""
+
+
+@pytest.fixture
+def simctl(script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> FakeSimctl:
+    fake = FakeSimctl({"OTHER": "iPhone 17"})
+    monkeypatch.setattr(script, "simctl", fake)
+    return fake
+
+
+class FakeXcodebuild:
+    """
+    xcodebuild under `subprocess.Popen`: it ends with `output` and `code` after `waits` of the script's checks (-1 for
+    never), calling `on_check` at each; `kill` ends it at once, logged in `log`, but with `pipe_held` a child keeps its
+    pipe open, so reading it after the kill times out with `partial`.
+    """
+
+    def __init__(self) -> None:
+        self.output:     str                = ""
+        self.code:       int                = 0
+        self.waits:      int                = 0
+        self.on_start:   Callable[[], None] = lambda: None
+        self.on_check:   Callable[[], None] = lambda: None
+        self.runs:       list[list[str]]    = []
+        self.kwargs:     dict[str, Any]     = {}
+        self.returncode: int | None         = None
+        self.pipe_held:  bool               = False
+        self.partial:    str | bytes | None = None
+        self.waited:     bool               = False
+        self.log:        list[tuple[str, ...]] = []
+
+    def __call__(self, argv: list[str], **kwargs: Any) -> Self:
+        self.runs.append(argv)
+        self.kwargs = kwargs
+        self.on_start()
+        return self
+
+    def communicate(self, timeout: float | None = None) -> tuple[str, None]:
+        if self.returncode == -signal.SIGKILL and self.pipe_held:
+            assert timeout is not None, "a held pipe would hang an unbounded read"
+            raise subprocess.TimeoutExpired("xcodebuild", timeout, output=self.partial)
+        if self.returncode is None and self.waits != 0:
+            self.waits -= 1
+            self.on_check()
+            raise subprocess.TimeoutExpired("xcodebuild", timeout or 0)
+        if self.returncode is None:
+            self.returncode = self.code
+        return self.output, None
+
+    def kill(self) -> None:
+        self.log.append(("kill",))
+        self.returncode = -signal.SIGKILL
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def wait(self, timeout: float | None = None) -> int | None:
+        if self.returncode is None and timeout is not None:
+            raise subprocess.TimeoutExpired("xcodebuild", timeout)
+        self.waited = True
+        return self.returncode
+
+
+@pytest.fixture
+def xcodebuild(script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> FakeXcodebuild:
+    fake = FakeXcodebuild()
+    monkeypatch.setattr(script.subprocess, "Popen", fake)
+    return fake
+
+
+@pytest.fixture(autouse=True)
+def crash_reports(script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """
+    A simulator shared library cache that is there, and an empty crash reports folder, never the Mac's own.
+    """
+    root = tmp_path_factory.mktemp("simulator")
+    (root / "dyld" / "26A434").mkdir(parents=True)
+    (root / "DiagnosticReports").mkdir()
+    monkeypatch.setattr(script, "DYLD_CACHE", root / "dyld")
+    monkeypatch.setattr(script, "CRASH_REPORTS", root / "DiagnosticReports")
+    return root / "DiagnosticReports"
+
+
+class EventLog:
+    """
+    The events of a run (shared with xcodebuild's start), to check their order.
+    """
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, ...]] = []
+
+    @property
+    def commands(self) -> list[str]:
+        return [event[0] for event in self.events]
+
+
+@pytest.fixture
+def log() -> EventLog:
+    return EventLog()
+
+
+@pytest.fixture(autouse=True)
+def keep_signal_handlers() -> Any:
+    """
+    A stop ignores later signals for good: give the test process its own handlers back.
+    """
+    saved = {signum: signal.getsignal(signum) for signum in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    yield
+    for signum, handler in saved.items():
+        signal.signal(signum, handler)
+
+
+@pytest.fixture(autouse=True)
+def inside_slot(script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    """
+    The run is the copy inside `build-queue run`, which the first copy started just now.
+    """
+    monkeypatch.setenv(script.IN_SLOT, str(time.time()))
+
+
+def argv_of(script: ModuleType, *args: str) -> list[str]:
+    return script.XcodeRun.from_argv(list(args)).to_argv()
+
+
+def tests_named(argv: list[str]) -> list[str]:
+    return [arg for arg in argv if arg.startswith(("-only-testing:", "-skip-testing:"))]
+
+
+# a helper, not a test
+tests_named.__test__ = False  # type: ignore[attr-defined]
+
+
+class TestArguments:
+    def test_the_default_runs_the_unit_tests_one_class_at_a_time(self, script: ModuleType) -> None:
+        argv = argv_of(script)
+        assert argv[:2] == ["xcodebuild", "test"]
+        assert "platform=iOS Simulator,name=iPhone 18 Pro" in argv
+        assert tests_named(argv) == ["-only-testing:FXIsoscopeTests"]
+        assert "-parallel-testing-enabled" not in argv
+
+    @pytest.mark.parametrize("action", ["test", "test-without-building"])
+    def test_a_test_run_collects_no_diagnostics(self, script: ModuleType, action: str) -> None:
+        argv = argv_of(script, "--action", action)
+        at = argv.index("-collect-test-diagnostics")
+        assert argv[at:at + 2] == ["-collect-test-diagnostics", "never"]
+
+    def test_a_run_without_building_takes_a_class_and_a_device(self, script: ModuleType) -> None:
+        argv = argv_of(script, "--action", "test-without-building", "--only", "FXIsoscopeUITests/IPadLayoutUITests",
+                       "--device", "iPad Air 11")
+        assert argv[:2] == ["xcodebuild", "test-without-building"]
+        assert "platform=iOS Simulator,name=iPad Air 11" in argv and "-resultBundlePath" in argv
+        assert argv[-1] == "-only-testing:FXIsoscopeUITests/IPadLayoutUITests"
+
+    def test_building_for_testing_runs_nothing(self, script: ModuleType) -> None:
+        argv = argv_of(script, "--action", "build-for-testing")
+        assert argv[:2] == ["xcodebuild", "build-for-testing"]
+        assert not any(a.startswith("-only-testing") for a in argv)
+        assert "-resultBundlePath" not in argv and "-collect-test-diagnostics" not in argv
+
+    def test_unit_runs_its_target(self, script: ModuleType) -> None:
+        assert tests_named(argv_of(script, "--suite", "unit")) == ["-only-testing:FXIsoscopeTests"]
+
+    def test_the_first_half_runs_each_of_its_classes(self, script: ModuleType) -> None:
+        assert tests_named(argv_of(script, "--suite", "ui-1")) == [
+            "-only-testing:FXIsoscopeUITests/WindowListUITests",
+            "-only-testing:FXIsoscopeUITests/AgentUITests",
+            "-only-testing:FXIsoscopeUITests/TranscriptFollowUITests",
+        ]
+
+    def test_the_second_half_skips_the_first_and_the_ipad_class(self, script: ModuleType) -> None:
+        assert tests_named(argv_of(script, "--action", "test-without-building", "--suite", "ui-2")) == [
+            "-only-testing:FXIsoscopeUITests",
+            "-skip-testing:FXIsoscopeUITests/WindowListUITests",
+            "-skip-testing:FXIsoscopeUITests/AgentUITests",
+            "-skip-testing:FXIsoscopeUITests/TranscriptFollowUITests",
+            "-skip-testing:FXIsoscopeUITests/IPadLayoutUITests",
+        ]
+
+    def test_only_the_halves_are_halves(self, script: ModuleType) -> None:
+        halves = {name: script.XcodeRun.from_argv(args).half for name, args in [
+            ("ui-1", ["--suite", "ui-1"]), ("ui-2", ["--suite", "ui-2"]), ("unit", ["--suite", "unit"]),
+            ("only", ["--only", "FXIsoscopeUITests/AgentUITests"]), ("build", ["--action", "build"])]}
+        assert halves == {"ui-1": "ui-1", "ui-2": "ui-2", "unit": None, "only": None, "build": None}
+
+    @pytest.mark.parametrize("suite", ["ui", "all"])
+    def test_a_whole_suite_run_is_refused_with_the_halves_named(self, script: ModuleType, suite: str,
+                                                                capsys: pytest.CaptureFixture[str]) -> None:
+        with pytest.raises(SystemExit) as refused:
+            script.XcodeRun.from_argv(["--suite", suite])
+        assert refused.value.code == 2
+        assert "the UI suite runs in two halves: `ui-1`, then `ui-2`" in capsys.readouterr().err
+
+    def test_each_named_class_exists(self, script: ModuleType) -> None:
+        # a rename would otherwise leave a half running nothing, or ui-2 running the iPad class
+        sources = "\n".join(path.read_text(encoding="utf-8")
+                            for path in (Path(__file__).resolve().parents[2] / "FXIsoscopeUITests").glob("*.swift"))
+        for name in (*script.UI_FIRST_HALF, script.IPAD_CLASS):
+            assert re.search(rf"\bclass {name}\b", sources), f"no class {name} in FXIsoscopeUITests/"
+
+    def test_only_names_its_own_tests(self, script: ModuleType) -> None:
+        argv = argv_of(script, "--only", "FXIsoscopeUITests/TreeUITests", "--device", "iPad Air 11")
+        assert argv[-1] == "-only-testing:FXIsoscopeUITests/TreeUITests"
+        assert "platform=iOS Simulator,name=iPad Air 11" in argv
+
+    def test_parallel_runs_on_clones(self, script: ModuleType) -> None:
+        argv = argv_of(script, "--suite", "ui-2", "--parallel", "3")
+        at = argv.index("-parallel-testing-enabled")
+        assert argv[at:at + 4] == ["-parallel-testing-enabled", "YES", "-parallel-testing-worker-count", "3"]
+
+    def test_the_ipad_suite_runs_the_ipad_class_on_the_ipad(self, script: ModuleType) -> None:
+        run = script.XcodeRun.from_argv(["--suite", "ipad"])
+        assert run.device == script.IPAD_DEVICE == "iPad Air 11"
+        assert tests_named(run.to_argv()) == ["-only-testing:FXIsoscopeUITests/IPadLayoutUITests"]
+        assert run.half is None
+
+    def test_the_ipad_suite_has_its_own_name_on_the_runner(self, script: ModuleType,
+                                                           monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        run = script.XcodeRun.from_argv(["--runner", "--suite", "ipad"])
+        assert run.device == script.IPAD_RUNNER_DEVICE == "iPad Air 11-inch (M4)"
+        assert "platform=iOS Simulator,name=iPad Air 11-inch (M4)" in run.to_argv()
+
+    def test_a_suite_that_names_its_device_refuses_another(self, script: ModuleType,
+                                                           capsys: pytest.CaptureFixture[str]) -> None:
+        with pytest.raises(SystemExit) as refused:
+            script.XcodeRun.from_argv(["--suite", "ipad", "--device", "iPad Pro 11"])
+        assert refused.value.code == 2
+        assert "--suite ipad runs on iPad Air 11: give no --device" in capsys.readouterr().err
+
+    def test_a_runner_run_is_unsigned_and_skips_plugin_validation(self, script: ModuleType,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        run = script.XcodeRun.from_argv(["--runner", "--suite", "unit"])
+        assert run.runner and run.item is None
+        assert run.to_argv()[-2:] == ["CODE_SIGNING_ALLOWED=NO", "-skipPackagePluginValidation"]
+        assert "CODE_SIGNING_ALLOWED=NO" not in argv_of(script, "--suite", "unit")
+
+    def test_runner_is_refused_outside_github_actions(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                      capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.delenv(script.RUNNER_ENV, raising=False)
+        with pytest.raises(SystemExit) as refused:
+            script.XcodeRun.from_argv(["--runner"])
+        assert refused.value.code == 2
+        assert "--runner is for GitHub Actions only" in capsys.readouterr().err
+
+    def test_runner_builds_where_it_runs(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                         capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        with pytest.raises(SystemExit) as refused:
+            script.XcodeRun.from_argv(["--runner", "--worktree", "engineer-2"])
+        assert refused.value.code == 2
+        assert "give no --worktree" in capsys.readouterr().err
+
+    def test_a_runner_run_needs_no_item_and_no_build_queue(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                           tmp_path: Path) -> None:
+        root = tmp_path / "beside" / "fx-isoscope"
+        (root / script.PROJECT).mkdir(parents=True)
+        (root.parent / script.SCOPEKIT).mkdir()
+        (root / "project.yml").write_text("name: FXIsoscope\n", encoding="utf-8")
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        monkeypatch.delenv(script.IN_SLOT, raising=False)
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", root)
+        monkeypatch.setattr(script.sys, "argv", ["xcode-test", "--runner", "--suite", "unit"])
+        monkeypatch.setattr(script.signal, "signal", lambda signum, handler: None)
+        monkeypatch.setattr(script, "through_build_queue", lambda run: pytest.fail("the runner skips the queue"))
+        monkeypatch.setattr(script.XcodeRun, "execute", lambda self: 0)
+        assert script.main() == 0
+
+    @pytest.mark.parametrize("args, on_github", [
+        (["--local", "false"], True),
+        (["--local", "false", "--suite", "ui-1"], True),
+        (["--local", "false", "--only", "FXIsoscopeTests/A"], True),
+        ([], False),
+        (["--local", "true"], False),
+        (["--action", "build"], False),
+        (["--action", "build-for-testing"], False),
+        (["--action", "test-without-building"], False),
+    ])
+    def test_only_a_plain_test_goes_to_github(self, script: ModuleType, args: list[str], on_github: bool) -> None:
+        assert script.XcodeRun.from_argv(args).on_github is on_github
+
+    @pytest.mark.parametrize("args", [["--device", "iPhone 17"], ["--parallel", "2"]])
+    def test_a_tuned_run_needs_local(self, script: ModuleType, args: list[str]) -> None:
+        run = script.XcodeRun.from_argv([*args, "--local", "false"])
+        assert "leave local true" in run.github_refusal()
+        assert script.XcodeRun.from_argv(args).on_github is False
+
+    def test_an_untuned_run_has_no_refusal(self, script: ModuleType) -> None:
+        assert script.XcodeRun.from_argv(["--local", "false"]).github_refusal() is None
+
+    @pytest.mark.parametrize("args, suite, filter", [
+        (["--local", "false"], "unit", ""),
+        (["--local", "false", "--suite", "ipad"], "ipad", ""),
+        (["--local", "false", "--only", "FXIsoscopeUITests/StatesUITests"], "unit", "FXIsoscopeUITests/StatesUITests"),
+    ])
+    def test_main_hands_a_test_to_the_github_run(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                  tmp_path: Path, args: list[str], suite: str, filter: str) -> None:
+        (tmp_path / "project.yml").write_text("name: FXIsoscope\n", encoding="utf-8")
+        monkeypatch.delenv(script.IN_SLOT, raising=False)
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        monkeypatch.setattr(script.sys, "argv", ["xcode-test", *args])
+        seen: list[tuple[Path, str, str]] = []
+
+        class Fake:
+            @classmethod
+            def from_root(cls, root: Path, suite: str, filter: str = "") -> Fake:
+                seen.append((root, suite, filter))
+                return cls()
+
+            def execute(self) -> int:
+                return 5
+
+        monkeypatch.setattr(script, "GitHubRun", Fake)
+        monkeypatch.setattr(script, "through_build_queue", lambda run: pytest.fail("GitHub is not the queue"))
+        assert script.main() == 5
+        assert seen == [(tmp_path, suite, filter)]
+
+    def test_main_refuses_a_tuned_github_run(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                              tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        (tmp_path / "project.yml").write_text("name: FXIsoscope\n", encoding="utf-8")
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        monkeypatch.setattr(script.sys, "argv", ["xcode-test", "--local", "false", "--parallel", "2"])
+        assert script.main() == 2
+        assert "refused: " in capsys.readouterr().out
+
+    def test_a_build_has_no_test_flags(self, script: ModuleType) -> None:
+        argv = argv_of(script, "--action", "build")
+        assert argv[:2] == ["xcodebuild", "build"]
+        assert "-resultBundlePath" not in argv and "-test-timeouts-enabled" not in argv
+        assert "-collect-test-diagnostics" not in argv
+
+    @pytest.mark.parametrize("args", [
+        ["--suite", "ui-1", "--only", "FXIsoscopeTests"],
+        ["--action", "build", "--suite", "ui-1"],
+        ["--action", "build", "--parallel", "2"],
+        ["--action", "build-for-testing", "--suite", "ui-2"],
+        ["--action", "build-for-testing", "--only", "FXIsoscopeTests"],
+        ["--action", "archive"],
+        ["--suite", "everything"],
+        ["--suite", "ui-3"],
+        ["--parallel", "0"],
+        ["--parallel", "two"],
+        ["--parallel", "9"],
+        ["--only", "-destination"],
+        ["--device", "iPad Air (M4)"],
+    ])
+    def test_nonsense_is_refused(self, script: ModuleType, args: list[str]) -> None:
+        with pytest.raises(SystemExit):
+            script.XcodeRun.from_argv(args)
+
+    def test_no_priority_is_left_to_the_build_queue(self, script: ModuleType) -> None:
+        run = script.XcodeRun.from_argv(["--item", "145125"])
+        assert run.priority is None
+        assert "--priority" not in script.queue_argv(run, "build-queue")
+
+    def test_a_given_priority_is_passed_to_the_build_queue(self, script: ModuleType) -> None:
+        argv = script.queue_argv(script.XcodeRun.from_argv(["--item", "145125", "--priority", "high"]),
+                                  "build-queue")
+        assert argv[argv.index("--priority") + 1] == "high"
+
+
+class TestReport:
+    def test_times_come_per_class_then_slowest(self, script: ModuleType) -> None:
+        text = script.Report(argv=["xcodebuild", "test"], code=0, output=UI_LOG, elapsed=754.4).to_text()
+        assert "wall clock: 12m 34s" in text
+        assert "test times: 4 UI tests, 1m 28s in all" in text
+        lines = text.splitlines()
+        tree, states = lines.index("  TreeUITests: 2 tests, 1m 09s"), lines.index("  StatesUITests: 1 tests, 19.1s")
+        assert tree < states, "the slowest class first"
+        slowest = lines.index("slowest 4:")
+        assert lines[slowest + 1] == "    61.2s  TreeUITests.testBack"
+        assert lines[slowest + 4] == "     0.1s  IPadLayoutUITests.testSplit"
+
+    def test_a_parallel_runs_lines_are_timed_too(self, script: ModuleType) -> None:
+        output = ("Test case 'StatesUITests.testFirstRun()' passed on 'Clone 1 of iPhone 18 Pro - Runner (1)' (4.113 seconds)\n"
+                  "Test case 'TreeUITests.testBack()' failed on 'Clone 2 of iPhone 18 Pro - Runner (2)' (61.250 seconds)\n")
+        text = script.Report(argv=["x"], code=0, output=output, elapsed=70).to_text()
+        assert "test times: 2 UI tests, 1m 05s in all" in text
+        assert "    61.2s  TreeUITests.testBack" in text and "     4.1s  StatesUITests.testFirstRun" in text
+
+    def test_failures_and_each_warning_once(self, script: ModuleType) -> None:
+        text = script.Report(argv=["x"], code=65, output=UI_LOG, elapsed=3).to_text()
+        assert "exit code: 65" in text and "wall clock: 3.0s" in text
+        assert "failures (1):" in text and "testBack]' failed (61.250" in text
+        assert "warnings (1):" in text
+
+    def test_a_unit_run_has_no_ui_times(self, script: ModuleType) -> None:
+        text = script.Report(argv=["x"], code=0, output="✔ Test a() passed after 0.001 seconds.\n", elapsed=20).to_text()
+        assert "test times" not in text
+
+    @pytest.mark.parametrize("half", ["ui-1", "ui-2"])
+    def test_a_half_past_twenty_minutes_ends_by_saying_to_move_a_class(self, script: ModuleType, half: str) -> None:
+        text = script.Report(argv=["x"], code=0, output=UI_LOG, elapsed=1500, half=half).to_text()
+        assert text.splitlines()[-1] == f"{half} took 25 min: move a class between the halves (UI_FIRST_HALF)"
+
+    def test_just_past_twenty_minutes_rounds_up(self, script: ModuleType) -> None:
+        text = script.Report(argv=["x"], code=0, output=UI_LOG, elapsed=1201, half="ui-1").to_text()
+        assert text.splitlines()[-1].startswith("ui-1 took 21 min:"), "never says 20 min for a run past the limit"
+
+    @pytest.mark.parametrize(("half", "elapsed"), [("ui-2", 1200), (None, 1700)])
+    def test_no_rebalance_line_within_twenty_minutes_or_outside_a_half(self, script: ModuleType, half: str | None,
+                                                                        elapsed: float) -> None:
+        text = script.Report(argv=["x"], code=0, output=UI_LOG, elapsed=elapsed, half=half).to_text()
+        assert "move a class" not in text
+
+    def test_a_long_output_shows_its_tail(self, script: ModuleType) -> None:
+        output = "\n".join(f"line {n}" for n in range(500))
+        text = script.Report(argv=["x"], code=0, output=output, elapsed=1).to_text()
+        assert f"(showing the last {script.TAIL_LINES} of 500 lines)" in text
+        assert text.endswith("line 499") and "line 10\n" not in text
+
+
+def git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args], cwd=cwd, check=True,
+                   capture_output=True)
+
+
+@pytest.fixture
+def repo(script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """
+    A main checkout with one worktree, worktrees/engineer-2, each with its project.yml.
+    """
+    main = tmp_path / "repo"
+    main.mkdir()
+    git(main, "init", "-q", "-b", "main")
+    (main / "project.yml").write_text("name: FXIsoscope\n", encoding="utf-8")
+    git(main, "add", "project.yml")
+    git(main, "commit", "-q", "-m", "one")
+    git(main, "worktree", "add", "-q", "worktrees/engineer-2", "-b", "two")
+    (main / "worktrees" / script.SCOPEKIT).symlink_to(tmp_path / script.SCOPEKIT)
+    monkeypatch.setattr(script, "WORKSPACE_ROOT", main)
+    return main
+
+
+@pytest.fixture(autouse=True)
+def scopekit(script: ModuleType, tmp_path: Path) -> Path:
+    """
+    fx-scopekit beside every checkout a test builds: tmp_path, and repo's main checkout.
+    """
+    for folder in (tmp_path.parent / script.SCOPEKIT, tmp_path / script.SCOPEKIT):
+        folder.mkdir(exist_ok=True)
+    return tmp_path / script.SCOPEKIT
+
+
+class TestWorktree:
+    def test_without_one_it_builds_the_main_checkout(self, script: ModuleType, repo: Path) -> None:
+        assert script.XcodeRun.from_argv([]).root == repo
+
+    def test_a_worktree_test_run_gets_its_own_simulator(self, script: ModuleType, repo: Path) -> None:
+        run = script.XcodeRun.from_argv(["--worktree", "engineer-2", "--only", "FXIsoscopeTests/A"])
+        assert run.device == "FX Test engineer-2"
+        assert "platform=iOS Simulator,name=FX Test engineer-2" in run.to_argv()
+        assert script.XcodeRun.from_argv(["--only", "FXIsoscopeTests/A"]).device == script.DEFAULT_DEVICE
+        named = script.XcodeRun.from_argv(["--worktree", "engineer-2", "--device", "iPad Air 11", "--suite", "unit"])
+        assert named.device == "iPad Air 11", "a named device wins"
+        assert script.XcodeRun.from_argv(["--worktree", "engineer-2", "--action", "build"]).device == \
+            script.DEFAULT_DEVICE
+
+    def test_a_listed_worktree_is_built_instead(self, script: ModuleType, repo: Path) -> None:
+        assert script.XcodeRun.from_argv(["--worktree", "engineer-2", "--action", "build"]).root == \
+            repo / "worktrees" / "engineer-2"
+        assert script.XcodeRun.from_argv(["--worktree", "engineer-2", "--only", "FXIsoscopeTests/A"]).root == \
+            repo / "worktrees" / "engineer-2"
+
+    @pytest.mark.parametrize("name", ["engineer", "engineer-", "../engineer-2", "engineer-2/..", "reviewer-2",
+                                      "engineer-2x", ""])
+    def test_any_other_name_is_refused(self, script: ModuleType, repo: Path, name: str) -> None:
+        with pytest.raises(SystemExit):
+            script.XcodeRun.from_argv(["--worktree", name])
+
+    def test_a_folder_git_doesnt_list_is_refused(self, script: ModuleType, repo: Path,
+                                                 capsys: pytest.CaptureFixture[str]) -> None:
+        (repo / "worktrees" / "engineer-3").mkdir()
+        with pytest.raises(SystemExit):
+            script.XcodeRun.from_argv(["--worktree", "engineer-3"])
+        assert "no git worktree of this repo at worktrees/engineer-3/" in capsys.readouterr().err
+
+    def test_a_link_to_a_listed_worktree_is_refused(self, script: ModuleType, repo: Path) -> None:
+        (repo / "worktrees" / "engineer-4").symlink_to(repo / "worktrees" / "engineer-2")
+        assert script.worktree_root("engineer-4") is None
+
+    def test_when_git_fails_nothing_is_a_worktree(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                  repo: Path) -> None:
+        monkeypatch.setattr(script.subprocess, "run",
+                            lambda argv, **_: subprocess.CompletedProcess(argv, 128, "", "fatal: not a git repo"))
+        assert script.worktree_root("engineer-2") is None
+
+    def test_its_build_log_and_project_follow_it(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                 repo: Path, xcodebuild: FakeXcodebuild) -> None:
+        tree = repo / "worktrees" / "engineer-2"
+        monkeypatch.setattr(script.sys, "argv", ["xcode-test", "--action", "build", "--item", "none",
+                                                 "--worktree", "engineer-2"])
+        made: list[Path] = []
+
+        def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            if argv[0] == "git":
+                # Popen is the fake xcodebuild here, so git's answer is given
+                return subprocess.CompletedProcess(argv, 0, f"worktree {repo}\n\nworktree {tree}\n", "")
+            made.append(kwargs["cwd"])
+            return subprocess.CompletedProcess(argv, 0, "ok", None)
+
+        monkeypatch.setattr(script.subprocess, "run", run)
+        assert script.main() == 0
+        assert made == [tree], "the worktree's project is generated"
+        assert xcodebuild.kwargs["cwd"] == tree
+        assert (tree / script.LOG_FILE).is_file() and not (repo / script.LOG_FILE).exists()
+
+    def test_without_the_scopekit_link_nothing_is_built(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                         repo: Path,
+                                                         capsys: pytest.CaptureFixture[str]) -> None:
+        (repo / "worktrees" / script.SCOPEKIT).unlink()
+        monkeypatch.setattr(script.sys, "argv", ["xcode-test", "--action", "build", "--item", "none",
+                                                 "--worktree", "engineer-2"])
+        assert script.main() == 2
+        assert "link it: worktrees/fx-scopekit -> ../../fx-scopekit" in capsys.readouterr().out
+
+
+class TestFrontMatter:
+    def test_bad_arguments_are_refused_before_anything_runs(self, script: ModuleType,
+                                                            monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        monkeypatch.setattr(script.sys, "argv", ["xcode-test", "--action", "nonsense"])
+        with pytest.raises(SystemExit) as refused:
+            script.main()
+        assert refused.value.code == 2
+        assert not (tmp_path / script.PROJECT).exists()
+
+    def test_its_front_matter_is_plain_yaml(self) -> None:
+        description = next(line for line in SCRIPT.read_text(encoding="utf-8").splitlines()
+                           if line.startswith("# description: "))
+        # a colon and a space in a plain scalar broke it once, and MICA dropped the tool
+        assert ": " not in description.removeprefix("# description: ")
+        assert "reported script" in description
+        # a reported script has no unsandboxed parameter, and MICA refuses one that declares it
+        assert "unsandboxed" not in SCRIPT.read_text(encoding="utf-8").split("# ---")[1]
+        assert "guarded" not in description
+
+    def test_it_lives_with_the_reported_scripts(self) -> None:
+        live = Path(__file__).resolve().parents[2] / ".microspace"
+        assert (live / "reported-scripts" / "xcode-test.py").is_file()
+        assert not (live / "unsafe-scripts" / "xcode-test.py").exists()
+
+
+class TestMain:
+    def test_a_kill_becomes_an_exit(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                    tmp_path: Path) -> None:
+        (tmp_path / "project.yml").write_text("name: FXIsoscope\n", encoding="utf-8")
+        (tmp_path / script.PROJECT).mkdir()
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        monkeypatch.setattr(script.sys, "argv", ["xcode-test", "--item", "none", "--local", "true"])
+        monkeypatch.setattr(script.XcodeRun, "execute", lambda self: 0)
+        installed: dict[int, Any] = {}
+        monkeypatch.setattr(script.signal, "signal", lambda signum, handler: installed.setdefault(signum, handler))
+        assert script.main() == 0
+        assert installed == {signal.SIGTERM: script.stop, signal.SIGINT: script.stop, signal.SIGHUP: script.stop}
+        with pytest.raises(SystemExit) as stopped:
+            script.stop(signal.SIGTERM, None)
+        assert stopped.value.code == 128 + signal.SIGTERM
+
+    def test_it_needs_the_project_yml(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                      tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        monkeypatch.setattr(script.sys, "argv", ["xcode-test"])
+        assert script.main() == 2
+        assert "no project.yml" in capsys.readouterr().out
+
+    @pytest.mark.parametrize(("made", "expected"), [(0, 0), (1, 1)])
+    def test_a_missing_project_is_generated_first(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                  tmp_path: Path, made: int, expected: int,
+                                                  xcodebuild: FakeXcodebuild) -> None:
+        (tmp_path / "project.yml").write_text("name: FXIsoscope\n", encoding="utf-8")
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        monkeypatch.setattr(script.sys, "argv", ["xcode-test", "--action", "build", "--item", "none"])
+        calls: list[list[str]] = []
+
+        def run(argv: list[str], **_: Any) -> subprocess.CompletedProcess[str]:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, made, "ok", None)
+
+        monkeypatch.setattr(script.subprocess, "run", run)
+        assert script.main() == expected
+        assert calls == [["scripts/make-project", "--no-open"]]
+        assert len(xcodebuild.runs) == (1 if made == 0 else 0), "a failed generation builds nothing"
+
+
+class TestExecute:
+    def test_it_runs_xcodebuild_and_reports(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                            tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                            simctl: FakeSimctl, xcodebuild: FakeXcodebuild) -> None:
+        stale = tmp_path / script.RESULT_BUNDLE
+        stale.mkdir(parents=True)
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        xcodebuild.output = UI_LOG
+        monkeypatch.setattr(script.time, "monotonic", itertools.chain([0.0], itertools.repeat(1300.0)).__next__)
+        assert script.XcodeRun.from_argv(["--suite", "ui-2"]).execute() == 0
+        assert not stale.exists(), "the last result bundle is cleared"
+        assert "-only-testing:FXIsoscopeUITests" in xcodebuild.runs[0]
+        assert xcodebuild.kwargs["cwd"] == tmp_path
+        out = capsys.readouterr().out
+        assert "test times: 4 UI tests" in out and "full log: build/xcode-test.log" in out
+        assert "ui-2 took 22 min: move a class between the halves" in out, "the run passes its half to the report"
+        assert (tmp_path / script.LOG_FILE).read_text(encoding="utf-8") == UI_LOG, "the whole output is kept"
+
+    def test_a_run_that_overruns_is_killed_and_said(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                    tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                                    simctl: FakeSimctl, xcodebuild: FakeXcodebuild) -> None:
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        xcodebuild.output, xcodebuild.waits = "partial line\n", -1
+        xcodebuild.on_start = lambda: simctl.booted.update(NEW="iPhone 18 Pro")
+        # one check inside the deadline, then one past it
+        monkeypatch.setattr(script.time, "monotonic", itertools.chain([0.0, 1000.0], itertools.repeat(2000.0)).__next__)
+        assert script.XcodeRun.from_argv([]).execute() == 124
+        assert xcodebuild.returncode == -signal.SIGKILL and xcodebuild.waits == -3, "killed at the second check"
+        out = capsys.readouterr().out
+        assert "partial line" in out and "timed out after 29 min" in out
+        assert "partial line" in (tmp_path / script.LOG_FILE).read_text(encoding="utf-8")
+        assert simctl.booted == {"OTHER": "iPhone 17"}, "a timed-out run still shuts its simulator down"
+
+
+class TestSimulators:
+    def test_a_run_shuts_down_its_destination_only(
+            self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+            capsys: pytest.CaptureFixture[str], simctl: FakeSimctl, xcodebuild: FakeXcodebuild) -> None:
+        simctl.booted["LEFT"] = "iPad Air 11"
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        xcodebuild.output, xcodebuild.code = "** TEST FAILED **\n", 65
+        xcodebuild.on_start = lambda: simctl.booted.update(THEIRS="iPhone 18 Pro Max")
+        assert script.XcodeRun.from_argv(["--device", "iPad Air 11"]).execute() == 65
+        assert simctl.booted == {"OTHER": "iPhone 17", "THEIRS": "iPhone 18 Pro Max"}, "others' simulators stay up"
+        assert ("--set", "testing", "shutdown", "all") not in simctl.calls, "no clones, so no other run's are touched"
+        assert "simulators shut down: iPad Air 11" in capsys.readouterr().out
+
+    def test_a_parallel_run_shuts_down_its_clones(self, script: ModuleType, simctl: FakeSimctl) -> None:
+        script.shut_down("iPhone 18 Pro", 2)
+        assert ("--set", "testing", "shutdown", "all") in simctl.calls
+
+    def test_a_run_ending_leaves_another_runs_simulator_up(self, script: ModuleType, capsys: pytest.CaptureFixture[str],
+                                                           simctl: FakeSimctl) -> None:
+        simctl.booted.update(MINE="iPhone 18 Pro", THEIRS="iPhone 18 Pro Max")
+        script.shut_down("iPhone 18 Pro", None)
+        assert simctl.booted == {"OTHER": "iPhone 17", "THEIRS": "iPhone 18 Pro Max"}
+        assert "simulators shut down: iPhone 18 Pro\n" in capsys.readouterr().out
+
+    def test_a_kill_still_shuts_down(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                     simctl: FakeSimctl, xcodebuild: FakeXcodebuild) -> None:
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        xcodebuild.waits = -1
+        xcodebuild.on_start = lambda: simctl.booted.update(NEW="iPhone 18 Pro")
+        xcodebuild.on_check = lambda: script.stop(signal.SIGTERM, None)
+        with pytest.raises(SystemExit):
+            script.XcodeRun.from_argv([]).execute()
+        assert xcodebuild.log == [("kill",)], "xcodebuild goes with it, at once"
+        assert "start_new_session" not in xcodebuild.kwargs, "in the script's group, which MICA ends"
+        assert "NEW" not in simctl.booted
+
+    def test_nothing_booted_is_said(self, script: ModuleType, capsys: pytest.CaptureFixture[str],
+                                    simctl: FakeSimctl) -> None:
+        script.shut_down("iPhone 18 Pro", None)
+        assert "simulators shut down: none booted" in capsys.readouterr().out
+
+    def test_a_build_leaves_the_simulators_alone(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                 tmp_path: Path, simctl: FakeSimctl,
+                                                 xcodebuild: FakeXcodebuild) -> None:
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        xcodebuild.output = "** BUILD SUCCEEDED **"
+        assert script.XcodeRun.from_argv(["--action", "build"]).execute() == 0
+        assert script.XcodeRun.from_argv(["--action", "build-for-testing"]).execute() == 0
+        assert simctl.calls == []
+
+    def test_a_run_without_building_shuts_down_too(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                   tmp_path: Path, simctl: FakeSimctl,
+                                                   xcodebuild: FakeXcodebuild) -> None:
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        xcodebuild.output = "** TEST EXECUTE SUCCEEDED **"
+        xcodebuild.on_start = lambda: simctl.booted.update(NEW="iPad Air 11")
+        run_ = script.XcodeRun.from_argv(["--action", "test-without-building", "--device", "iPad Air 11"])
+        assert run_.execute() == 0
+        assert "NEW" not in simctl.booted
+
+    @pytest.mark.parametrize("listing", ["", "not json"])
+    def test_an_unreadable_list_is_nothing_booted(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                  listing: str) -> None:
+        monkeypatch.setattr(script, "simctl", lambda *args: listing)
+        assert script.booted() == {}
+
+    @pytest.mark.parametrize(("outcome", "expected"), [(0, "out"), (1, ""), (None, "")])
+    def test_simctl_gives_its_output_only_on_success(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                     outcome: int | None, expected: str) -> None:
+        def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            assert argv == ["xcrun", "simctl", "shutdown", "X"] and kwargs["timeout"] == script.SIMCTL_TIMEOUT
+            if outcome is None:
+                raise subprocess.TimeoutExpired(argv, 1)
+            return subprocess.CompletedProcess(argv, outcome, "out", "")
+
+        monkeypatch.setattr(script.subprocess, "run", run)
+        assert script.simctl("shutdown", "X") == expected
+
+
+class TestSimulatorHealth:
+    @pytest.mark.parametrize("cache", ["empty", "missing"])
+    def test_a_gone_cache_refuses_before_booting(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                 tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                                 simctl: FakeSimctl, xcodebuild: FakeXcodebuild, cache: str) -> None:
+        if cache == "empty":
+            (tmp_path / "dyld").mkdir()
+        monkeypatch.setattr(script, "DYLD_CACHE", tmp_path / "dyld")
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        assert script.XcodeRun.from_argv([]).execute() == script.CACHE_GONE_CODE
+        out = capsys.readouterr().out
+        assert "shared library cache is gone" in out and "sim-repair" in out and "154028" in out
+        assert simctl.calls == [] and xcodebuild.runs == [], "nothing booted, nothing run"
+
+    def test_a_runner_run_does_not_look_for_the_macs_cache(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                          tmp_path: Path, simctl: FakeSimctl,
+                                                          xcodebuild: FakeXcodebuild) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        monkeypatch.setattr(script, "DYLD_CACHE", tmp_path / "dyld")
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        assert script.XcodeRun.from_argv(["--runner"]).execute() == 0
+        assert len(xcodebuild.runs) == 1
+
+    def test_a_build_needs_no_cache(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                    simctl: FakeSimctl, xcodebuild: FakeXcodebuild) -> None:
+        monkeypatch.setattr(script, "DYLD_CACHE", tmp_path / "dyld")
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        assert script.XcodeRun.from_argv(["--action", "build"]).execute() == 0
+        assert len(xcodebuild.runs) == 1
+
+    def test_the_first_springboard_crash_stops_the_run(
+            self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+            capsys: pytest.CaptureFixture[str], simctl: FakeSimctl, xcodebuild: FakeXcodebuild,
+            crash_reports: Path) -> None:
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        crash = crash_reports / "SpringBoard-2026-12-06-003000.ips"
+
+        def crashes() -> None:
+            crash.write_text("{}", encoding="utf-8")
+            # later than the run's start, whatever the file system's clock granularity
+            os.utime(crash, (time.time() + 10, time.time() + 10))
+
+        xcodebuild.output, xcodebuild.waits = "launching\n", -1
+        xcodebuild.on_start = lambda: simctl.booted.update(NEW="iPhone 18 Pro")
+        xcodebuild.on_check = crashes
+        assert script.XcodeRun.from_argv(["--suite", "ui-1"]).execute() == script.CRASHED_CODE
+        assert xcodebuild.returncode == -signal.SIGKILL and xcodebuild.waits == -2, "killed at the first check after the crash"
+        out = capsys.readouterr().out
+        assert "SpringBoard crashed in the simulator (SpringBoard-2026-12-06-003000.ips)" in out
+        assert "154028" in out and "launching" in out
+        assert "SpringBoard crashed" in (tmp_path / script.LOG_FILE).read_text(encoding="utf-8")
+        assert "NEW" not in simctl.booted, "a stopped run still shuts its simulator down"
+
+    def test_older_reports_and_other_crashes_let_the_run_go_on(
+            self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, simctl: FakeSimctl,
+            xcodebuild: FakeXcodebuild, crash_reports: Path) -> None:
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        old = crash_reports / "SpringBoard-2026-12-05-215000.ips"
+        old.write_text("{}", encoding="utf-8")
+        os.utime(old, (0, 0))
+        xcodebuild.output, xcodebuild.waits = "** TEST SUCCEEDED **", 2
+        xcodebuild.on_check = lambda: (crash_reports / "PosterBoard-2026-12-06-003000.ips").write_text(
+            "{}", encoding="utf-8")
+        assert script.XcodeRun.from_argv([]).execute() == 0
+        assert xcodebuild.returncode == 0 and xcodebuild.waits == 0
+
+    @pytest.mark.parametrize(("partial", "kept"), [(b"partial \xff", "partial �"), ("partial", "partial"),
+                                                   (None, "")])
+    @pytest.mark.parametrize("stop", ["crash", "deadline"])
+    def test_a_pipe_held_past_the_kill_does_not_hang(
+            self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, simctl: FakeSimctl,
+            xcodebuild: FakeXcodebuild, crash_reports: Path, partial: str | bytes | None, kept: str,
+            stop: str) -> None:
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        if stop == "crash":
+            crash = crash_reports / "SpringBoard-2026-12-06-003000.ips"
+            crash.write_text("{}", encoding="utf-8")
+            os.utime(crash, (time.time() + 10, time.time() + 10))
+        else:
+            monkeypatch.setattr(script, "RUN_TIMEOUT", 0)
+        xcodebuild.waits, xcodebuild.pipe_held, xcodebuild.partial = -1, True, partial
+        xcodebuild.on_start = lambda: simctl.booted.update(NEW="iPhone 18 Pro")
+        expected = script.CRASHED_CODE if stop == "crash" else script.TIMED_OUT_CODE
+        assert script.XcodeRun.from_argv(["--suite", "ui-1"]).execute() == expected
+        assert xcodebuild.waited, "reaped without the pipe's end"
+        log = (tmp_path / script.LOG_FILE).read_text(encoding="utf-8")
+        assert log.startswith(kept + "\n")
+        assert ("SpringBoard crashed" if stop == "crash" else "timed out") in log
+        assert "NEW" not in simctl.booted, "the simulators still shut down"
+
+    def test_a_report_gone_before_it_is_read_is_old(self, script: ModuleType, tmp_path: Path) -> None:
+        gone = tmp_path / "SpringBoard-gone.ips"
+        gone.symlink_to(tmp_path / "nowhere")
+        assert script.modified(gone) == 0.0
+        assert script.CrashWatch(folder=tmp_path, since=1.0).first_crash() is None
+
+
+
+def run_main(script: ModuleType, monkeypatch: pytest.MonkeyPatch, root: Path, *args: str) -> int:
+    (root / "project.yml").write_text("name: FXIsoscope\n", encoding="utf-8")
+    (root / script.PROJECT).mkdir(exist_ok=True)
+    monkeypatch.setattr(script, "WORKSPACE_ROOT", root)
+    monkeypatch.setattr(script.sys, "argv", ["xcode-test", "--action", "build", "--local", "true", *args])
+    monkeypatch.setattr(script.signal, "signal", lambda signum, handler: None)
+    return script.main()
+
+
+class TestBuildQueueArguments:
+    def test_the_item_and_its_priority_are_kept(self, script: ModuleType) -> None:
+        run = script.XcodeRun.from_argv(["--item", "051737", "--priority", "high", "--only", "X/Y"])
+        assert (run.item, run.priority) == ("051737", "high")
+        assert script.XcodeRun.from_argv(["--action", "build", "--item", "none"]).priority is None
+        assert script.XcodeRun.from_argv(["--suite", "ui-1", "--item", "none"]).item == "none"
+
+    def test_no_item_no_slot(self, script: ModuleType) -> None:
+        assert script.XcodeRun.from_argv([]).item is None
+
+    def test_a_build_of_several_items_lists_them_all(self, script: ModuleType) -> None:
+        run = script.XcodeRun.from_argv(["--item", "014302,031111,031427,031428", "--priority", "high"])
+        assert (run.item, run.priority) == ("014302,031111,031427,031428", "high")
+
+    @pytest.mark.parametrize("args", [["--item", "51737"], ["--item", "abcdef"], ["--item", "--only"],
+                                      ["--item", "051737", "--priority", "urgent"],
+                                      ["--item", "014302, 031111"], ["--item", "014302,"], ["--item", ",014302"],
+                                      ["--item", "014302,,031111"], ["--item", "014302,none"],
+                                      ["--item", "none,014302"], ["--item", "014302;031111"],
+                                      ["--item", "014302\n"]])
+    def test_a_bad_item_or_priority_is_refused(self, script: ModuleType, args: list[str]) -> None:
+        with pytest.raises(SystemExit):
+            script.XcodeRun.from_argv(args)
+
+    def test_the_front_matter_requires_the_item(self) -> None:
+        front = SCRIPT.read_text(encoding="utf-8").split("# ---")[1]
+        assert "#   - name: item\n#     arg-type: string\n#     description: \"unless `local` is false" in front
+        assert "#   - name: local\n" in front
+        assert "#   - name: priority\n" in front
+
+
+class FakeBuildQueue:
+    """
+    `build-queue run` as a process: it records how it was started, and ends with `code` unless a wait is cut short.
+    """
+
+    def __init__(self) -> None:
+        self.argv:        list[str]            = []
+        self.kwargs:      dict[str, Any]       = {}
+        self.code:        int                  = 0
+        self.cut_short:   BaseException | None = None
+        self.stuck:       bool                 = False
+        self.log:         list[str]            = []
+        self.returncode:  int | None           = None
+
+    def __call__(self, argv: list[str], **kwargs: Any) -> Self:
+        self.argv, self.kwargs = argv, kwargs
+        return self
+
+    def wait(self, timeout: float | None = None) -> int:
+        if self.cut_short and self.returncode is None:
+            cut, self.cut_short = self.cut_short, None
+            raise cut
+        if self.stuck and timeout is not None:
+            raise subprocess.TimeoutExpired("build-queue", timeout)
+        if self.returncode is None:
+            self.returncode = self.code
+        return self.returncode
+
+    def poll(self) -> int | None:
+        return self.returncode
+
+    def terminate(self) -> None:
+        self.log.append("terminate")
+
+    def kill(self) -> None:
+        self.log.append("kill")
+        self.returncode = -signal.SIGKILL
+
+
+class TestBuildQueueRun:
+    @pytest.fixture
+    def outside(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                tmp_path_factory: pytest.TempPathFactory) -> FakeBuildQueue:
+        """
+        The first copy of the script, started by the agent: it is not yet inside `build-queue run`.
+        """
+        monkeypatch.delenv(script.IN_SLOT)
+        installed = str(tmp_path_factory.mktemp("bin") / "build-queue")
+        monkeypatch.setattr(script.shutil, "which", lambda name: installed if name == "build-queue" else None)
+        fake = FakeBuildQueue()
+        monkeypatch.setattr(script.subprocess, "Popen", fake)
+        return fake
+
+    def test_a_run_with_no_item_is_refused_before_anything(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                           tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                                           outside: FakeBuildQueue,
+                                                           xcodebuild: FakeXcodebuild) -> None:
+        assert run_main(script, monkeypatch, tmp_path) == script.NO_ITEM_CODE
+        assert "name the backlog item" in capsys.readouterr().out
+        assert outside.argv == []
+
+    def test_it_runs_itself_through_build_queue_run_with_a_heavy_slot_for_a_build(
+            self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+            outside: FakeBuildQueue) -> None:
+        assert run_main(script, monkeypatch, tmp_path, "--item", "051737", "--priority", "high") == 0
+        assert outside.argv == [shutil.which("build-queue"), "--command", "run",
+                                "--item", "051737", "--size", "2", "--priority", "high", "--minutes", "30",
+                                "--run", "xcode-test build", "--",
+                                sys.executable, "-E", "-s", str(SCRIPT.resolve()),
+                                "--action", "build", "--local", "true", "--item", "051737", "--priority", "high"]
+        assert abs(float(outside.kwargs["env"][script.IN_SLOT]) - time.time()) < 60, \
+            "the marker is when the call began: the copy inside the slot builds, and never queues again"
+        assert outside.kwargs["env"]["MICA_MICROSPACE_ROOT"]
+
+    @pytest.mark.parametrize(("args", "label"), [
+        (["--action", "test", "--suite", "unit"], "xcode-test test unit"),
+        (["--action", "test", "--suite", "ui-1"], "xcode-test test ui-1"),
+        (["--action", "test-without-building", "--suite", "ui-2"], "xcode-test test-without-building ui-2"),
+        (["--action", "test", "--only", "FXIsoscopeUITests/StatesUITests"],
+         "xcode-test test FXIsoscopeUITests/StatesUITests"),
+        (["--action", "preview", "--screen", "agent"], "xcode-test preview agent"),
+    ])
+    def test_the_claim_records_the_command_it_runs(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                   tmp_path: Path, outside: FakeBuildQueue, args: list[str],
+                                                   label: str) -> None:
+        assert run_main(script, monkeypatch, tmp_path, "--item", "044548", *args) == 0
+        assert outside.argv[outside.argv.index("--run") + 1] == label
+
+    @pytest.mark.parametrize("action", ["build", "build-for-testing", "preview"])
+    def test_a_build_claims_size_2(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                   outside: FakeBuildQueue, action: str) -> None:
+        extra = ["--screen", "agent"] if action == "preview" else []
+        assert run_main(script, monkeypatch, tmp_path, "--item", "073430", "--action", action, *extra) == 0
+        assert outside.argv[outside.argv.index("--size") + 1] == "2"
+
+    @pytest.mark.parametrize("action", ["test", "test-without-building"])
+    def test_a_test_run_claims_size_1_even_when_it_builds_first(self, script: ModuleType,
+                                                                monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                                outside: FakeBuildQueue, action: str) -> None:
+        assert run_main(script, monkeypatch, tmp_path, "--item", "073430", "--action", action) == 0
+        assert outside.argv[outside.argv.index("--size") + 1] == "1"
+
+    def test_a_build_of_several_items_is_queued_as_one(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                       tmp_path: Path, outside: FakeBuildQueue) -> None:
+        assert run_main(script, monkeypatch, tmp_path, "--item", "014302,031111") == 0
+        assert outside.argv[outside.argv.index("--item") + 1] == "014302,031111"
+        assert "--priority" not in outside.argv
+
+    @pytest.mark.parametrize("code", [1, 65, 124])
+    def test_the_runs_exit_code_passes_through(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                               tmp_path: Path, outside: FakeBuildQueue, code: int) -> None:
+        outside.code = code
+        assert run_main(script, monkeypatch, tmp_path, "--item", "none") == code
+
+    @pytest.mark.parametrize(("code", "shown"), [(-signal.SIGKILL, 137), (-signal.SIGTERM, 143)])
+    def test_a_run_killed_by_a_signal_exits_as_the_shell_shows_it(self, script: ModuleType,
+                                                                  monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                                  outside: FakeBuildQueue, code: int,
+                                                                  shown: int) -> None:
+        outside.code = code
+        assert run_main(script, monkeypatch, tmp_path, "--item", "none") == shown
+
+    def test_its_own_output_is_not_captured(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                            tmp_path: Path, outside: FakeBuildQueue) -> None:
+        run_main(script, monkeypatch, tmp_path, "--item", "none")
+        assert "stdout" not in outside.kwargs and "stderr" not in outside.kwargs, "the output goes straight to the caller"
+
+    def test_a_second_stop_signal_cannot_cut_off_the_shutdown(self, script: ModuleType,
+                                                              monkeypatch: pytest.MonkeyPatch) -> None:
+        handlers: dict[int, Any] = {}
+        monkeypatch.setattr(script.signal, "signal", lambda signum, handler: handlers.update({signum: handler}))
+        with pytest.raises(SystemExit):
+            script.stop(signal.SIGTERM, None)
+        assert handlers == {signum: signal.SIG_IGN for signum in script.STOP_SIGNALS}
+
+    def test_the_wait_for_the_slot_counts_against_the_calls_limit(self, script: ModuleType,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(script.IN_SLOT, str(time.time() - 600))
+        left = script.run_deadline(0.0)
+        assert left == pytest.approx(script.RUN_TIMEOUT - 600, abs=5)
+
+    def test_with_no_wait_the_whole_limit_is_left(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.delenv(script.IN_SLOT)
+        assert script.run_deadline(0.0) == pytest.approx(script.RUN_TIMEOUT, abs=5)
+
+    def test_the_copy_says_how_long_it_waited(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                              tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                              xcodebuild: FakeXcodebuild) -> None:
+        monkeypatch.setenv(script.IN_SLOT, str(time.time() - 300))
+        assert run_main(script, monkeypatch, tmp_path, "--item", "none") == 0
+        assert "waited 300 s for the build slot" in capsys.readouterr().out
+
+    def test_inside_the_slot_it_builds_and_queues_nothing(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                          tmp_path: Path, xcodebuild: FakeXcodebuild) -> None:
+        assert run_main(script, monkeypatch, tmp_path, "--item", "none") == 0
+        assert len(xcodebuild.runs) == 1
+        assert "build-queue" not in " ".join(xcodebuild.runs[0])
+
+    @pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT, signal.SIGHUP])
+    def test_a_stop_ends_the_queued_run_so_the_tool_frees_the_slot(self, script: ModuleType,
+                                                                  monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                                  outside: FakeBuildQueue, signum: int) -> None:
+        outside.cut_short = SystemExit(128 + signum)
+        with pytest.raises(SystemExit) as stopped:
+            run_main(script, monkeypatch, tmp_path, "--item", "none")
+        assert stopped.value.code == 128 + signum
+        assert outside.log == ["terminate"]
+
+    def test_a_queued_run_that_ignores_the_stop_is_killed(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                          tmp_path: Path, outside: FakeBuildQueue) -> None:
+        outside.cut_short, outside.stuck = SystemExit(143), True
+        with pytest.raises(SystemExit):
+            run_main(script, monkeypatch, tmp_path, "--item", "none")
+        assert outside.log == ["terminate", "kill"]
+
+    def test_without_the_build_queue_nothing_is_built(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                       tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                                       outside: FakeBuildQueue) -> None:
+        monkeypatch.setattr(script.shutil, "which", lambda name: None)
+        assert run_main(script, monkeypatch, tmp_path, "--item", "none") == script.QUEUE_ERR_CODE
+        assert "is not on PATH" in capsys.readouterr().out
+        assert outside.argv == []
+
+    def test_the_build_queue_comes_from_path_not_an_installed_file(self, script: ModuleType) -> None:
+        text = SCRIPT.read_text(encoding="utf-8")
+        assert "build-queue.py" not in text
+        assert "safe-scripts/build-queue" not in text
+        assert script.BUILD_QUEUE == "build-queue"
+
+
+class TestPosterBoard:
+    @pytest.mark.parametrize(("disabled", "said"), [("", True), ('"com.apple.PosterBoard" => disabled', False)])
+    def test_the_destination_is_booted_and_posterboard_disabled_once(self, script: ModuleType,
+                                                                     monkeypatch: pytest.MonkeyPatch,
+                                                                     capsys: pytest.CaptureFixture[str],
+                                                                     disabled: str, said: bool) -> None:
+        calls: list[tuple[str, ...]] = []
+
+        def simctl(*args: str) -> str:
+            calls.append(args)
+            match args:
+                case ("list", "devices", "available", "--json"):
+                    return json.dumps({"devices": {"iOS": [{"udid": "U1", "name": "iPhone 18 Pro"},
+                                                           {"udid": "U2", "name": "iPhone 17"}]}})
+                case ("spawn", _, "launchctl", "print-disabled", "system"):
+                    return disabled
+            return ""
+
+        monkeypatch.setattr(script, "simctl", simctl)
+        script.silence_posterboard("iPhone 18 Pro")
+        assert ("boot", "U1") in calls and ("bootstatus", "U1") in calls
+        assert all("U2" not in call for call in calls)
+        assert (("spawn", "U1", "launchctl", "disable", "system/com.apple.PosterBoard") in calls) == said
+        assert ("PosterBoard disabled in iPhone 18 Pro" in capsys.readouterr().out) == said
+
+    def test_an_unreadable_device_list_is_no_devices(self, script: ModuleType,
+                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(script, "simctl", lambda *args: "not json")
+        assert script.all_devices() == {}
+
+
+# MICA's executor: on a cancel or timeout it TERMs a script's process group, waits this long, then KILLs the group
+MICA_KILL_GRACE: float = 3.0
+
+
+class TestStop:
+    def test_a_signal_kills_the_build_then_shuts_down(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                      tmp_path: Path, simctl: FakeSimctl, xcodebuild: FakeXcodebuild,
+                                                      log: EventLog) -> None:
+        def logged(*args: str) -> str:
+            if "shutdown" in args:
+                log.events.append(("shutdown",))
+            return simctl(*args)
+
+        monkeypatch.setattr(script, "simctl", logged)
+        xcodebuild.log, xcodebuild.waits = log.events, -1
+        xcodebuild.on_start = lambda: simctl.booted.update(NEW="iPhone 18 Pro")
+        xcodebuild.on_check = lambda: script.stop(signal.SIGTERM, None)
+        with pytest.raises(SystemExit):
+            run_main(script, monkeypatch, tmp_path, "--item", "none", "--action", "test")
+        assert log.commands[:2] == ["kill", "shutdown"]
+        assert "terminate" not in log.commands, "no TERM grace: the shutdown needs MICA's 3 s"
+
+    def test_a_build_is_killed_on_sigint_too(self, script: ModuleType, xcodebuild: FakeXcodebuild) -> None:
+        xcodebuild.waits = -1
+        xcodebuild.on_check = lambda: script.stop(signal.SIGINT, None)
+        with pytest.raises(SystemExit):
+            script.run_watched(["xcodebuild"], Path.cwd(), time.monotonic() + 60, None)
+        assert xcodebuild.log == [("kill",)] and xcodebuild.waited
+
+
+# a build that ignores TERM and sleeps; its process group goes in a file
+BUILD_STUB: str = """\
+import os, signal, sys, time
+signal.signal(signal.SIGTERM, signal.SIG_IGN)
+open(sys.argv[1], "w").write(str(os.getpgid(0)))
+print("building", flush=True)
+time.sleep(60)
+"""
+
+
+class TestRealStop:
+    """
+    A real build that ignores TERM: a stop ends it at once, and it ran in the script's process group.
+    """
+
+    def test_a_stop_ends_the_build_at_once(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                      tmp_path: Path) -> None:
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        monkeypatch.setattr(script, "WATCH_EVERY", 0.1)
+        (stub := tmp_path / "build.py").write_text(BUILD_STUB, encoding="utf-8")
+        group = tmp_path / "group"
+        started: list[subprocess.Popen[str]] = []
+        popen = script.subprocess.Popen
+        monkeypatch.setattr(script.subprocess, "Popen", lambda *args, **kwargs: started.append(
+            popen(*args, **kwargs)) or started[-1])
+        stopped_at: list[float] = []
+
+        class Stopping:
+            def first_crash(self) -> None:
+                if group.is_file() and group.read_text(encoding="utf-8"):
+                    stopped_at.append(time.monotonic())
+                    script.stop(signal.SIGTERM, None)
+
+        with pytest.raises(SystemExit):
+            script.run_watched([sys.executable, "-I", str(stub), str(group)], Path.cwd(), time.monotonic() + 30,
+                               Stopping())
+        took = time.monotonic() - stopped_at[0]
+        assert started[0].returncode == -signal.SIGKILL, "TERM was ignored, so it was killed"
+        assert took < MICA_KILL_GRACE / 3, f"ended {took:.1f} s after the stop"
+        assert int(group.read_text(encoding="utf-8")) == os.getpgid(0), "in the script's process group"
+
+
+class TestPreview:
+    def test_a_preview_builds_for_its_own_simulator(self, script: ModuleType) -> None:
+        argv = argv_of(script, "--action", "preview", "--screen", "switcher", "--device", "iPad Air 11")
+        assert argv[:2] == ["xcodebuild", "build"]
+        assert f"platform=iOS Simulator,name={script.PREVIEW_DEVICE}" in argv
+        assert "-resultBundlePath" not in argv
+
+    @pytest.mark.parametrize("args", [
+        ["--action", "preview"],
+        ["--action", "preview", "--screen", "-x"],
+        ["--action", "preview", "--screen", "a b"],
+        ["--action", "build", "--screen", "switcher"],
+        ["--device", "FX Preview"],
+    ])
+    def test_a_bad_preview_is_refused(self, script: ModuleType, args: list[str]) -> None:
+        with pytest.raises(SystemExit):
+            script.XcodeRun.from_argv(args)
+
+    def test_a_stop_needs_no_slot(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                  tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        (tmp_path / "project.yml").write_text("name: FXIsoscope\n", encoding="utf-8")
+        (tmp_path.parent / script.SCOPEKIT).mkdir(exist_ok=True)
+        fake = FakeSimctl({"PREVIEW": script.PREVIEW_DEVICE, "OTHER": "iPhone 17"})
+        monkeypatch.setattr(script, "simctl", fake)
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        monkeypatch.setattr(script.sys, "argv", ["xcode-test", "--action", "preview-stop", "--item", "none"])
+        assert script.main() == 0
+        assert fake.booted == {"OTHER": "iPhone 17"}, "only the preview's simulator is shut down"
+        assert "preview stopped" in capsys.readouterr().out
+
+    def test_a_stop_with_no_preview_says_so(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                            capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setattr(script, "simctl", FakeSimctl({"OTHER": "iPhone 17"}))
+        assert script.stop_preview() == 0
+        assert "no preview open" in capsys.readouterr().out
+
+    def test_a_launch_installs_then_starts_in_demo_mode_and_leaves_it_booted(
+            self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        fake = FakeSimctl({})
+        checked: list[tuple[tuple[str, ...], dict[str, str]]] = []
+        monkeypatch.setattr(script, "simctl", fake)
+        monkeypatch.setattr(script, "silence_posterboard", lambda destination: None)
+        monkeypatch.setattr(script, "simctl_checked",
+                            lambda *args, env=None: (checked.append((args, env or {})) or (0, "")))
+        opened: list[list[str]] = []
+        monkeypatch.setattr(script.subprocess, "run", lambda argv, **_: opened.append(argv))
+        app = tmp_path / "FXIsoscope.app"
+        assert script.launch_preview("UDID", app, "terminal") == 0
+        assert ("boot", "UDID") in fake.calls and not any(call[0] == "shutdown" for call in fake.calls)
+        assert [args for args, _ in checked] == [("install", "UDID", str(app)),
+                                                 ("launch", "--terminate-running-process", "UDID", script.BUNDLE_ID)]
+        env = checked[1][1]
+        assert env["SIMCTL_CHILD_FX_DEMO"] == "1" and env["SIMCTL_CHILD_FX_DEMO_SCREEN"] == "terminal"
+        assert opened == [["open", "-a", "Simulator", "--args", "-CurrentDeviceUDID", "UDID"]]
+
+    def test_a_failed_install_says_which_step(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                              tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setattr(script, "simctl", FakeSimctl({"UDID": script.PREVIEW_DEVICE}))
+        monkeypatch.setattr(script, "silence_posterboard", lambda destination: None)
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, env=None: (1, "no such app"))
+        assert script.launch_preview("UDID", tmp_path, "switcher") == script.PREVIEW_FAILED
+        assert "simctl install failed" in capsys.readouterr().out
+
+    def test_a_test_run_leaves_a_booted_preview_up(self, script: ModuleType) -> None:
+        fake = FakeSimctl({"PREVIEW": script.PREVIEW_DEVICE, "NEW": "iPhone 18 Pro"})
+        script.simctl = fake
+        script.shut_down("iPhone 18 Pro", None)
+        assert fake.booted == {"PREVIEW": script.PREVIEW_DEVICE}
+
+    def test_a_test_simulator_is_made_once_and_then_found(self, script: ModuleType,
+                                                         monkeypatch: pytest.MonkeyPatch) -> None:
+        made: list[tuple[str, ...]] = []
+        monkeypatch.setattr(script, "all_devices", lambda: {})
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, env=None: (made.append(args), (0, "NEW-UDID\n"))[1])
+        assert script.device_udid("FX Test engineer-2", "iPhone 18 Pro") == "NEW-UDID"
+        assert made == [("create", "FX Test engineer-2", "iPhone 18 Pro")]
+        monkeypatch.setattr(script, "all_devices", lambda: {"FOUND": "FX Test engineer-2"})
+        assert script.device_udid("FX Test engineer-2", "iPhone 18 Pro") == "FOUND"
+        assert len(made) == 1
+
+    def test_a_worktrees_test_simulator_is_deleted_when_its_run_ends(self, script: ModuleType,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+        deleted: list[tuple[str, ...]] = []
+        monkeypatch.setattr(script, "all_devices", lambda: {"MINE": "FX Test engineer-2", "OTHER": "FX Test engineer-3",
+                                                            "PREVIEW": script.PREVIEW_DEVICE})
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, env=None: (deleted.append(args), (0, ""))[1])
+        script.delete_test_device("FX Test engineer-2")
+        assert deleted == [("delete", "MINE")]
+
+    def test_a_failed_delete_is_said(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                     capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setattr(script, "all_devices", lambda: {"MINE": "FX Test engineer-2"})
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, env=None: (1, "Unable to delete\n"))
+        script.delete_test_device("FX Test engineer-2")
+        out = capsys.readouterr().out
+        assert "simulator not deleted: FX Test engineer-2: Unable to delete" in out and "simulator deleted" not in out
+
+    def test_nothing_to_delete_is_said(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                       capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setattr(script, "all_devices", lambda: {})
+        script.delete_test_device("FX Test engineer-2")
+        assert "no simulator to delete: FX Test engineer-2" in capsys.readouterr().out
+
+    def test_a_run_deletes_its_worktree_simulator_at_its_end_and_on_a_kill(
+            self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, simctl: FakeSimctl,
+            xcodebuild: FakeXcodebuild) -> None:
+        deleted: list[tuple[str, ...]] = []
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        monkeypatch.setattr(script, "all_devices", lambda: {"FXT": "FX Test engineer-2"})
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, env=None: (deleted.append(args), (0, ""))[1])
+        xcodebuild.output = "** TEST EXECUTE SUCCEEDED **"
+        assert script.XcodeRun.from_argv(["--device", "FX Test engineer-2"]).execute() == 0
+        assert deleted == [("delete", "FXT")], "deleted after a normal end"
+        deleted.clear()
+        xcodebuild.returncode = None
+        xcodebuild.waits = -1
+        xcodebuild.on_check = lambda: script.stop(signal.SIGTERM, None)
+        with pytest.raises(SystemExit):
+            script.XcodeRun.from_argv(["--device", "FX Test engineer-2"]).execute()
+        assert deleted == [("delete", "FXT")], "and after a kill"
+
+    def test_no_other_simulator_is_deleted(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        fake = FakeSimctl({})
+        script.simctl = fake
+        monkeypatch.setattr(script, "all_devices", lambda: {"A": "iPhone 18 Pro", "P": script.PREVIEW_DEVICE})
+        script.delete_test_device("iPhone 18 Pro")
+        script.delete_test_device(script.PREVIEW_DEVICE)
+        assert not any(call[0] == "delete" for call in fake.calls)
+
+    def test_a_new_preview_simulator_takes_the_last_line_as_its_udid(self, script: ModuleType,
+                                                                     monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(script, "simctl", FakeSimctl({}))
+        monkeypatch.setattr(script, "simctl_checked",
+                            lambda *args, env=None: (0, "No runtime specified, using 'iOS 27.0'\nNEW-UDID\n"))
+        assert script.preview_udid() == "NEW-UDID"
+
+
+class TestNoSceneRerun:
+    LOG: str = "✘ Test itsWindowsAreDark() recorded an issue\n  ↳ hosted app has no window scene\n"
+
+    def test_a_failed_run_with_no_scene_reruns_once_when_time_is_left(self, script: ModuleType) -> None:
+        assert script.rerun_for_no_scene(1, self.LOG, took=60.0, left=600.0)
+
+    def test_no_time_left_means_no_rerun(self, script: ModuleType) -> None:
+        assert not script.rerun_for_no_scene(1, self.LOG, took=60.0, left=59.0)
+
+    def test_other_failures_crashes_timeouts_and_passes_do_not_rerun(self, script: ModuleType) -> None:
+        assert not script.rerun_for_no_scene(1, "✘ Test x() failed\n", took=1.0, left=600.0)
+        assert not script.rerun_for_no_scene(script.CRASHED_CODE, self.LOG, took=1.0, left=600.0)
+        assert not script.rerun_for_no_scene(script.TIMED_OUT_CODE, self.LOG, took=1.0, left=600.0)
+        assert not script.rerun_for_no_scene(0, self.LOG, took=1.0, left=600.0)
+
+    def test_the_message_matches_the_swift_helpers(self, script: ModuleType) -> None:
+        swift = SCRIPT.parents[2] / "FXIsoscopeTests" / "HostedScene.swift"
+        assert f'"{script.NO_SCENE}"' in swift.read_text(encoding="utf-8")
+
+    def test_a_no_scene_run_reruns_once_on_a_fresh_simulator(
+            self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+            capsys: pytest.CaptureFixture[str], simctl: FakeSimctl, xcodebuild: FakeXcodebuild) -> None:
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        xcodebuild.output = TestNoSceneRerun.LOG
+        xcodebuild.on_start = lambda: (setattr(xcodebuild, "returncode", None),
+                                       setattr(xcodebuild, "code", 1 if len(xcodebuild.runs) == 1 else 7))
+        assert script.XcodeRun.from_argv([]).execute() == 7
+        assert len(xcodebuild.runs) == 2
+        out = capsys.readouterr().out
+        assert out.count("retrying once on a fresh simulator: the hosted app had no window scene (device ") == 1
+        assert "no retry" not in out
+
+    def test_with_no_time_left_it_does_not_rerun_and_says_so(
+            self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+            capsys: pytest.CaptureFixture[str], simctl: FakeSimctl, xcodebuild: FakeXcodebuild) -> None:
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        xcodebuild.output, xcodebuild.code = TestNoSceneRerun.LOG, 1
+        clock = itertools.count(0.0, 10.0)
+        monkeypatch.setattr(script.time, "monotonic", lambda: next(clock))
+        deadlines = iter([1e9])
+        monkeypatch.setattr(script, "run_deadline", lambda started: next(deadlines, started + 1.0))
+        assert script.XcodeRun.from_argv([]).execute() == 1
+        assert len(xcodebuild.runs) == 1
+        assert "no retry: not enough time left" in capsys.readouterr().out
+
+
+
+class TestSimulatorLock:
+    def test_it_waits_while_another_run_holds_the_lock(
+            self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+            capsys: pytest.CaptureFixture[str]) -> None:
+        import fcntl
+        lock = tmp_path / "simulator.lock"
+        monkeypatch.setattr(script, "SIMULATOR_LOCK", lock)
+        other = open(lock, "a")
+        fcntl.flock(other, fcntl.LOCK_EX)
+        sleeps: list[float] = []
+
+        def let_go(seconds: float) -> None:
+            sleeps.append(seconds)
+            other.close()
+
+        monkeypatch.setattr(script.time, "sleep", let_go)
+        with script.simulator_lock():
+            pass
+        out = capsys.readouterr().out
+        assert len(sleeps) == 1
+        assert "waiting for another simulator run to end" in out
+        assert "s for the simulator" in out
+
+    def test_a_free_lock_is_taken_without_a_word(
+            self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+            capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setattr(script, "SIMULATOR_LOCK", tmp_path / "simulator.lock")
+        with script.simulator_lock():
+            pass
+        assert capsys.readouterr().out == ""
+
+    @pytest.mark.parametrize(("action", "held"), [
+        ("test", True), ("test-without-building", True),
+        ("build", False), ("build-for-testing", False)])
+    def test_only_a_test_run_holds_it(
+            self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, action: str, held: bool) -> None:
+        import fcntl
+        lock = tmp_path / "simulator.lock"
+        monkeypatch.setattr(script, "SIMULATOR_LOCK", lock)
+        seen: list[bool] = []
+
+        def probe(self: Any) -> int:
+            with open(lock, "a") as handle:
+                try:
+                    fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    seen.append(False)
+                except OSError:
+                    seen.append(True)
+            return 0
+
+        monkeypatch.setattr(script.XcodeRun, "execute_locked", probe)
+        assert script.XcodeRun.from_argv(["--action", action, "--item", "none"]).execute() == 0
+        assert seen == [held]

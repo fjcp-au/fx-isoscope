@@ -903,7 +903,9 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
         - **start it during the build:** `--step boot` asks for the boot and returns; CoreSimulator's own service finishes it while the no-simulator build runs, and `--step simulator` waits for it after
         - **cache a started simulator:** `ci.yml` restores `~/Library/Developer/CoreSimulator/Devices` before any `simctl` call, keyed on Xcode's version and the image's, and saves it when the job ends well
         - **time the first call alone:** the step "First simulator call" runs `simctl list -j devices`, which on macos-26 can take minutes while the runtimes mount
-        - **wait for the full start, on one UDID:** `simctl bootstatus <udid> -b` (`BOOT_WAIT` 540 s) on `first_device`, the first simulator of the name, never the name itself
+        - **wait for the full start, on one UDID:** `simctl bootstatus <udid> -b` on `first_device`, the first simulator of the name, never the name itself
+            - the wait is what is left of `BOOT_WAIT` (540 s) after the earlier calls
+            - when the start does not finish, the wait step fails with exit 8 and makes no further simulator calls
     - a runner run passes `-jobs 2` (`RUNNER_JOBS`)
     - the build with no simulator makes arm64 only (`ARCHS=arm64`)
     - the run's deadline (`RUN_TIMEOUT`) counts from the script's own start when there is no build queue, so the setup before xcodebuild counts too; a kill for it names the phase it stopped in, and the heartbeat names the current phase

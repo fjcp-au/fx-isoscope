@@ -902,8 +902,8 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
     - four free changes for the simulator's start (Felix, 2026-12-28 15:47; the limits stay)
         - **start it, then wait:** `--step boot` asks for the boot and returns, and `--step simulator` waits for it
         - **not during the build:** run 52228685203 started it during the no-simulator build, and its processes starved the runner (load 485, 91 MB free, build over its limit), so it starts after the build
-        - **no simulator cache (125700):** the cache of `~/Library/Developer/CoreSimulator/Devices` (restore, save and key) is dropped from `ci.yml`: the first run that restored it hung before the test runner connected, and a cold boot passed (run 52290431709)
-            - not proven until the deciding runs: one test class with the cache (branch at the sampling commit) and the full suite without it
+        - **no simulator cache (125700):** the cache of `~/Library/Developer/CoreSimulator/Devices` (restore, save and key) is dropped from `ci.yml`: the slower cold start does no harm
+            - the cache is not shown to be the cause of the hang (run 52282987400 passed with it restored); the retry below is the fix for the hang
         - **one retry on a hung runner (125700):** when xcodebuild says "test runner hung before establishing connection" (GitHub's image bug 15553: the app's launch is lost in the simulator's start-up storm), `xcode-test.py` runs it once more on the same booted simulator, with no reboot, if the time left holds a run as long as the first (`rerun_for_hang`, like the no-scene rerun on a fresh simulator)
             - the single-test step's limit is 15 min (step 16), so a hang of about 7 min and the retry fit
         - **cache the build too:** the derived data is restored by a separate step before the build and saved after the tests, never before them (a save loads the starved runner, and the tests have 5 min to start); the build stays on disk when they fail

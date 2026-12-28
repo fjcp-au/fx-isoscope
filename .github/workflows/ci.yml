@@ -328,7 +328,7 @@ jobs:
           fi
 
       - name: Run the tests
-        timeout-minutes: ${{ inputs.filter != '' && 6 || 30 }}
+        timeout-minutes: ${{ inputs.filter != '' && 16 || 30 }}
         env:
           SUITE: ${{ inputs.suite }}
           FILTER: ${{ inputs.filter }}
@@ -352,7 +352,7 @@ jobs:
           # the last status carries the step's result; a runner that dies leaves its last pending one
           trap 'code=$?; kill $beat; if [ $code -eq 0 ]; then post success; else post failure; fi' EXIT
           if [ -n "$FILTER" ]; then
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 5 --action test-without-building --only "$FILTER"
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 15 --action test-without-building --only "$FILTER"
           else
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action test-without-building --suite "$SUITE"
           fi

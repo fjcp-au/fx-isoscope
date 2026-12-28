@@ -2201,6 +2201,47 @@ class TestNoSceneRerun:
         assert "no retry: not enough time left" in capsys.readouterr().out
 
 
+class TestRunnerHungRerun:
+    LOG: str = "FXIsoscope encountered an error (The test runner hung before establishing connection.)\n"
+
+    def test_a_hung_runner_reruns_once_when_time_is_left(self, script: ModuleType) -> None:
+        assert script.rerun_for_hang(65, self.LOG, took=400.0, left=900.0)
+
+    def test_no_time_left_means_no_rerun(self, script: ModuleType) -> None:
+        assert not script.rerun_for_hang(65, self.LOG, took=400.0, left=399.0)
+
+    def test_other_failures_crashes_timeouts_and_passes_do_not_rerun(self, script: ModuleType) -> None:
+        assert not script.rerun_for_hang(1, "✘ Test x() failed\n", took=1.0, left=600.0)
+        assert not script.rerun_for_hang(script.CRASHED_CODE, self.LOG, took=1.0, left=600.0)
+        assert not script.rerun_for_hang(script.TIMED_OUT_CODE, self.LOG, took=1.0, left=600.0)
+        assert not script.rerun_for_hang(0, self.LOG, took=1.0, left=600.0)
+
+    def test_a_hung_run_reruns_once_on_the_same_simulator(
+            self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+            capsys: pytest.CaptureFixture[str], simctl: FakeSimctl, xcodebuild: FakeXcodebuild) -> None:
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        xcodebuild.output = self.LOG
+        xcodebuild.on_start = lambda: (setattr(xcodebuild, "returncode", None),
+                                       setattr(xcodebuild, "code", 65 if len(xcodebuild.runs) == 1 else 0))
+        assert script.XcodeRun.from_argv([]).execute() == 0
+        assert len(xcodebuild.runs) == 2
+        out = capsys.readouterr().out
+        assert out.count("retrying once on the same simulator: the test runner hung before connecting (device ") == 1
+        assert "no retry" not in out
+
+    def test_with_no_time_left_it_does_not_rerun_and_says_so(
+            self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+            capsys: pytest.CaptureFixture[str], simctl: FakeSimctl, xcodebuild: FakeXcodebuild) -> None:
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
+        xcodebuild.output, xcodebuild.code = self.LOG, 65
+        clock = itertools.count(0.0, 10.0)
+        monkeypatch.setattr(script.time, "monotonic", lambda: next(clock))
+        deadlines = iter([1e9])
+        monkeypatch.setattr(script, "run_deadline", lambda started: next(deadlines, started + 1.0))
+        assert script.XcodeRun.from_argv([]).execute() == 65
+        assert len(xcodebuild.runs) == 1
+        assert "no retry: not enough time left" in capsys.readouterr().out
+
 
 class TestSimulatorLock:
     def test_it_waits_while_another_run_holds_the_lock(
@@ -2292,7 +2333,7 @@ class TestWorkflowLimits:
         assert "--limit 15 --step generic-build --action build-for-testing --only" in text
         assert "--action test-without-building" in text
 
-    @pytest.mark.parametrize(("step", "limit"), [("Build the app and the tests", 15), ("Run the tests", 5)])
+    @pytest.mark.parametrize(("step", "limit"), [("Build the app and the tests", 15), ("Run the tests", 15)])
     def test_a_single_test_has_a_short_limit_and_its_step_outlasts_it(self, step: str, limit: int) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")
         assert f"--runner --limit {limit} --" in text

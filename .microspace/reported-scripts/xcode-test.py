@@ -129,6 +129,8 @@ CRASHED_CODE:    int                 = 125
 TIMED_OUT_CODE:  int                 = 124
 # the message FXIsoscopeTests/HostedScene.swift fails a test with when the hosted app has no window scene (a test checks the two match)
 NO_SCENE:        str                 = "hosted app has no window scene"
+# what xcodebuild says when the app's launch was lost and the test runner never connected (125700, runner-images #15553)
+RUNNER_HUNG:     str                 = "test runner hung before establishing connection"
 # how often a running xcodebuild is checked for a crash and the deadline
 WATCH_EVERY:     Seconds             = 5.0
 KILL_GRACE:      Seconds             = 10.0
@@ -365,6 +367,21 @@ def rerun_for_no_scene(code: int, log: str, took: Seconds, left: Seconds) -> boo
     the first (`took`).
     """
     return no_scene_failure(code, log) and left >= took
+
+
+def runner_hung_failure(code: int, log: str) -> bool:
+    """
+    True when a test run failed because the test runner never connected (not a crash, not a timeout).
+    """
+    return code not in (0, CRASHED_CODE, TIMED_OUT_CODE) and RUNNER_HUNG in log
+
+
+def rerun_for_hang(code: int, log: str, took: Seconds, left: Seconds) -> bool:
+    """
+    True when a hung test runner is worth one rerun on the same simulator: `left` seconds hold another run as long as
+    the first (`took`).
+    """
+    return runner_hung_failure(code, log) and left >= took
 
 
 def run_deadline(started: Seconds) -> Seconds:
@@ -706,6 +723,13 @@ class XcodeRun:
                 print(f"retrying once on a fresh simulator: the hosted app had no window scene (device {self.device})")
                 shut_down(self.device, self.parallel)
                 silence_posterboard(self.device)
+                return self.run_xcodebuild(CrashWatch.from_now())
+            if runner_hung_failure(code, log):
+                left = run_deadline(time.monotonic()) - time.monotonic()
+                if not rerun_for_hang(code, log, self.took, left):
+                    print("no retry: not enough time left")
+                    return code
+                print(f"retrying once on the same simulator: the test runner hung before connecting (device {self.device})")
                 return self.run_xcodebuild(CrashWatch.from_now())
             return code
         finally:

@@ -1486,6 +1486,17 @@ class TestDiagnostics:
         assert argv[argv.index("-destination") + 1] == script.GENERIC_DESTINATION
         assert argv[1] == "build-for-testing" and "-only-testing:FXIsoscopeTests/ThermalLogTests" in argv
 
+    def test_a_runner_limits_xcodebuilds_parallel_jobs(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        argv = script.XcodeRun.from_argv(["--runner", "--action", "build-for-testing"]).to_argv()
+        assert argv[argv.index("-jobs") + 1] == script.RUNNER_JOBS
+        assert "ARCHS=arm64" not in argv, "only the build with no simulator is arm64 only"
+
+    def test_the_build_with_no_simulator_makes_arm64_only(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        argv = script.XcodeRun.from_argv(["--runner", "--step", "generic-build", "--action", "build-for-testing"]).to_argv()
+        assert "ARCHS=arm64" in argv
+
     def test_a_runners_filtered_build_for_testing_builds_only_that_target(self, script: ModuleType,
                                                                        monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(script.RUNNER_ENV, "true")

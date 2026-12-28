@@ -178,7 +178,11 @@ LOAD_COMMANDS:   tuple[tuple[str, ...], ...] = (
     ("ps", "-Ao", "pid,pcpu,rss,etime,comm", "-r"),
 )
 LOAD_LINES:      int                 = 25
-RUNNER_ARGS:     tuple[str, ...]     = ("CODE_SIGNING_ALLOWED=NO", "-skipPackagePluginValidation")
+# the runner has 3 CPUs and 7 GB: its first diagnostic run (011909) showed a load of 77 and no memory left, so xcodebuild
+# runs fewer jobs at once, and the build with no simulator makes arm64 only (a generic destination builds every arch)
+RUNNER_JOBS:     str                 = "2"
+RUNNER_ARGS:     tuple[str, ...]     = ("-jobs", RUNNER_JOBS, "CODE_SIGNING_ALLOWED=NO", "-skipPackagePluginValidation")
+GENERIC_ARGS:    tuple[str, ...]     = ("ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO")
 # the whole UI suite outlives the tool call's 30-minute wait, so these are refused
 WHOLE_SUITES:    tuple[str, ...]     = ("ui", "all")
 WHOLE_REFUSAL:   str                 = "the UI suite runs in two halves: `ui-1`, then `ui-2`"
@@ -509,6 +513,7 @@ class XcodeRun:
                    "-parallel-testing-worker-count", str(self.parallel)] if testing and self.parallel else []),
                 *(f"-only-testing:{target}" for target in self.targets),
                 *(f"-skip-testing:{skip}" for skip in self.skips),
+                *(GENERIC_ARGS if self.step == "generic-build" else ()),
                 *(RUNNER_ARGS if self.runner else ())]
 
     def setup_step(self) -> int:

@@ -183,19 +183,21 @@ jobs:
           FILTER: ${{ inputs.filter }}
           GH_TOKEN: ${{ github.token }}
         run: |
+          post() {
+            last=$(tail -n 1 build/xcode-test.log 2>/dev/null | tr -cd '[:print:]' | tr -d '"\\' | cut -c1-70)
+            load=$(sysctl -n vm.loadavg | awk '{print $2}')
+            free=$(vm_stat | awk '/Pages free/ {printf "%d", $3 * 16384 / 1048576}')
+            curl -s --max-time 10 -X POST -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+              -d "{\"state\":\"$1\",\"context\":\"heartbeat\",\"description\":\"load $load free ${free}MB: $last\"}" > /dev/null || true
+          }
           heartbeat() {
-            while sleep 30; do
-              last=$(tail -n 1 build/xcode-test.log 2>/dev/null | tr -d '"\\' | cut -c1-70)
-              load=$(sysctl -n vm.loadavg | awk '{print $2}')
-              free=$(vm_stat | awk '/Pages free/ {printf "%d", $3 * 16384 / 1048576}')
-              curl -s --max-time 10 -X POST -H "Authorization: Bearer $GH_TOKEN" \
-                "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
-                -d "{\"state\":\"pending\",\"context\":\"heartbeat\",\"description\":\"load $load free ${free}MB: $last\"}" > /dev/null || true
-            done
+            while sleep 30; do post pending; done
           }
           heartbeat &
           beat=$!
-          trap 'kill $beat' EXIT
+          # the last status carries the step's result; a runner that dies leaves its last pending one
+          trap 'code=$?; kill $beat; if [ $code -eq 0 ]; then post success; else post failure; fi' EXIT
           if [ -n "$FILTER" ]; then
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 5 --action test-without-building --only "$FILTER"
           else

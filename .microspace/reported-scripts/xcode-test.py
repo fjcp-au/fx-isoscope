@@ -143,7 +143,7 @@ PHASE_LINES:     tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^Test Suite '(All|Selected) tests' started"),   "build done, testing started"),
 )
 FIRST_CASE:      re.Pattern[str]     = re.compile(r"^Test [Cc]ase '.*' started")
-SAFE_NAME:       re.Pattern[str]     = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_/ .-]*$")
+SAFE_NAME:       re.Pattern[str]     = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_/ .,-]*$")
 FAILURE_MARKERS: tuple[str, ...]     = (" error: ", "** BUILD FAILED **", "** TEST FAILED **", "✘", "' failed (")
 WARNING_MARKER:  str                 = " warning: "
 # XCTest: Test Case '-[FXIsoscopeUITests.StatesUITests testFirstRun]' passed (19.078 seconds).
@@ -214,7 +214,8 @@ QUIET_TIMEOUT:   int                 = 20
 # calendar, health, fitness, mail, widget, Siri, Screen Time, maps and location services, and the simulator's Spotlight.
 # The unit tests host the app alone, so for the unit suite every launchd job of the simulator whose label holds one of
 # these is removed. Not chronod, widget, maps or routined: the app has Live Activities, a widget extension, location and
-# geocoding, which those serve (the UI and iPad suites use all of it, so they get none of this removal)
+# geocoding, which those serve. The UI and iPad suites get the same removal: on the runner they ran at a load of 561 with 218
+# simulator processes (run 52314123182, each tap 3 to 8 s), and none of these jobs is one the app's screens use (020350)
 QUIET_PATTERNS:  tuple[str, ...]     = ("maild", "icloudmail", "health", "fitness",
                                         "siriactionsd", "siriinference", "screentime",
                                         "calaccessd", "mobilecal", "parsecd", "spotlight", "passbook", "familycircle",
@@ -548,6 +549,13 @@ class XcodeRun:
             suite_device = (named.runner_device if args.runner else named.device)
             if suite_device and args.device:
                 parser.error(f"--suite {args.suite} runs on {suite_device}: give no --device")
+        if args.only:
+            # the iPad class skips itself on an iPhone (a green run that tested nothing, 020350): it gets the iPad's simulator
+            on_ipad = [target.split("/")[1:2] == [IPAD_CLASS] for target in args.only.split(",")]
+            if any(on_ipad) and not all(on_ipad):
+                parser.error(f"--only names {IPAD_CLASS} with other classes: they need different simulators, so run it alone")
+            if all(on_ipad):
+                suite_device = SUITES["ipad"].runner_device if args.runner else SUITES["ipad"].device
         device   = args.device or suite_device or (f"{TEST_DEVICE}{args.worktree}" if args.worktree and args.action in TESTING
                                                     else DEFAULT_DEVICE)
         parallel = int(args.parallel) if args.parallel else None
@@ -561,7 +569,7 @@ class XcodeRun:
             return cls(action=args.action, targets=(), device=device, item=item, priority=args.priority, root=root,
                        runner=args.runner, step=args.step)
         if args.only:
-            return cls(action=args.action, targets=(args.only,), device=device, parallel=parallel, item=item, priority=args.priority,
+            return cls(action=args.action, targets=tuple(args.only.split(",")), device=device, parallel=parallel, item=item, priority=args.priority,
                        root=root, runner=args.runner, local=local, tuned=tuned, step=args.step)
         name  = args.suite or DEFAULT_SUITE
         suite = SUITES[name]
@@ -642,7 +650,7 @@ class XcodeRun:
         mark.parent.mkdir(parents=True, exist_ok=True)
         mark.write_text(str(time.time()), encoding="utf-8")
         print(f"phase: booted in {round(booted_at - started)} s", flush=True)
-        quiet_services(self.device, started + BOOT_WAIT, patterns=self.unit_only)
+        quiet_services(self.device, started + BOOT_WAIT, patterns=True)
         print(f"phase: services took {round(time.perf_counter() - booted_at)} s", flush=True)
         print(f"phase: simulator ready ({self.device}) after {round(time.perf_counter() - started)} s", flush=True)
         return 0
@@ -661,14 +669,6 @@ class XcodeRun:
         Whether this is a runner's tests from the build's files alone (no project is needed).
         """
         return self.runner and self.action == "test-without-building" and not self.step
-
-    @property
-    def unit_only(self) -> bool:
-        """
-        Whether the run is unit tests alone: the unit suite, or `only` classes of the unit target. The UI and iPad suites use
-        what QUIET_PATTERNS leaves for the unit tests.
-        """
-        return self.suite == "unit" or (bool(self.targets) and all(target.startswith("FXIsoscopeTests") for target in self.targets))
 
     def machine_size(self) -> int:
         """

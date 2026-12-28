@@ -909,7 +909,12 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
         - **only a finished start is saved:** every simulator is shut down first, and the save needs the wait step and the shutdown (2 min) to have passed, because a saved cache is never replaced
         - **cache the build too:** the derived data is restored the same way and saved after the tests, never before them (a save loads the starved runner, and the tests have 5 min to start); the build stays on disk when they fail
         - **saves never fail the job:** both have `continue-on-error` and short limits (2 and 3 min), so the job allows 110 min (Felix, 17:11: up to 120)
-        - **time the first call alone:** the step "First simulator call" runs `simctl list -j devices`, which on macos-26 can take minutes while the runtimes mount
+        - **time the first call alone:** the step "First simulator call" runs `simctl list -j devices`, which on macos-26 can take minutes while the runtimes mount (limit 3 min; the project step 3 min, to pay for the two steps below)
+        - **delete what the tests never use** (011909: run 52258386690 starved before its first test, the CoreSimulator volume process on top; runner-images #15247): two steps after the first call, before the build
+            - `--runner --step trim-devices` (2 min) deletes every device but `iPhone 18 Pro` and `iPad Air 11-inch (M4)` on the latest iOS runtime
+            - `--runner --step trim-runtimes` (3 min) deletes every runtime but the latest iOS one (tvOS, watchOS, visionOS, older iOS), plainly, then with `sudo -n`
+            - each delete has its own 60 s limit and the step a 100 s budget; both steps have `continue-on-error`, and say each failure
+            - the boot starts only after the build, so the walk never overlaps compiling
         - **wait for the full start, on one UDID:** `simctl bootstatus <udid> -b` on `first_device`, the first simulator of the name, never the name itself
             - the wait is what is left of `BOOT_WAIT` (540 s) after the earlier calls
             - when the start does not finish, the wait step fails with exit 8 and makes no further simulator calls

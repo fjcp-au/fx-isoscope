@@ -107,8 +107,21 @@ jobs:
 
       # on macos-26 the first simctl call alone can take minutes while the runtimes mount (runner-images #15247)
       - name: First simulator call
-        timeout-minutes: 5
+        timeout-minutes: 3
         run: time xcrun simctl list -j devices > /dev/null
+
+      # 011909: run 52258386690 starved before its first test (load 276 to 441, 65 MB free, the CoreSimulator volume
+      # process on top): CoreSimulator walks every runtime's tree (runner-images #15247). So drop the devices and
+      # runtimes the suites never use, here, before the build; each in its own timed step, a failure changes nothing
+      - name: Delete the simulators the tests do not use
+        timeout-minutes: 2
+        continue-on-error: true
+        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step trim-devices
+
+      - name: Delete the simulator runtimes the tests do not use
+        timeout-minutes: 3
+        continue-on-error: true
+        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step trim-runtimes
 
       - name: Show the runner's setup
         timeout-minutes: 2
@@ -120,7 +133,7 @@ jobs:
       # each part below is its own step with its own limit, so a hang shows where it is;
       # all of them run xcode-test.py, which holds the only test path
       - name: Generate the project
-        timeout-minutes: 5
+        timeout-minutes: 3
         run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step project
 
       # 011909: a build with no simulator booted, to tell a boot's contention from a build that stalls alone;

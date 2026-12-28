@@ -1344,6 +1344,77 @@ class TestPosterBoard:
         script.quiet_services("iPhone 18 Pro", time.perf_counter() + 5.5)
         assert timeouts and max(timeouts) <= 5
 
+    def test_only_the_suites_two_devices_on_the_latest_ios_are_kept(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                                    capsys: pytest.CaptureFixture[str]) -> None:
+        rt = "com.apple.CoreSimulator.SimRuntime."
+        listing = {"devices": {
+            f"{rt}iOS-26-4": [{"udid": "OLD", "name": "iPhone 18 Pro"}],
+            f"{rt}iOS-27-0": [{"udid": "PHONE", "name": "iPhone 18 Pro"}, {"udid": "PAD", "name": "iPad Air 11-inch (M4)"},
+                              {"udid": "MAX", "name": "iPhone 18 Pro Max"}],
+            f"{rt}tvOS-27-0": [{"udid": "TV", "name": "Apple TV"}]}}
+        deleted: list[str] = []
+        monkeypatch.setattr(script, "simctl", lambda *args: json.dumps(listing))
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, timeout: (deleted.append(args[1]) or (0, "")))
+        assert script.trim_devices() == 0
+        assert sorted(deleted) == ["MAX", "OLD", "TV"]
+        assert "deleted 3 of 3" in capsys.readouterr().out
+
+    def test_a_device_that_will_not_delete_is_said_and_the_step_goes_on(self, script: ModuleType,
+                                                                       monkeypatch: pytest.MonkeyPatch,
+                                                                       capsys: pytest.CaptureFixture[str]) -> None:
+        listing = {"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
+            {"udid": "A", "name": "iPhone 17"}, {"udid": "B", "name": "iPhone 16"}]}}
+        monkeypatch.setattr(script, "simctl", lambda *args: json.dumps(listing))
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, timeout: (1, "busy") if args[1] == "A" else (0, ""))
+        assert script.trim_devices() == 0
+        out = capsys.readouterr().out
+        assert "not deleted: iPhone 17" in out and "deleted 1 of 2" in out
+
+    def test_deletes_stop_when_the_budget_is_spent(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                   capsys: pytest.CaptureFixture[str]) -> None:
+        listing = {"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-0": [{"udid": "A", "name": "iPhone 17"}]}}
+        monkeypatch.setattr(script, "TRIM_BUDGET", -1.0)
+        monkeypatch.setattr(script, "simctl", lambda *args: json.dumps(listing))
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, **kwargs: pytest.fail("no time, no call"))
+        script.trim_devices()
+        assert "no time left" in capsys.readouterr().out
+
+    def test_every_runtime_but_the_latest_ios_is_deleted_with_sudo_when_plain_fails(self, script: ModuleType,
+                                                                                    monkeypatch: pytest.MonkeyPatch,
+                                                                                    capsys: pytest.CaptureFixture[str]) -> None:
+        platform = "com.apple.platform.iphonesimulator"
+        rt = "com.apple.CoreSimulator.SimRuntime."
+        runtimes = {"N": {"platformIdentifier": platform, "runtimeIdentifier": f"{rt}iOS-27-0"},
+                    "O": {"platformIdentifier": platform, "runtimeIdentifier": f"{rt}iOS-26-4"},
+                    "T": {"platformIdentifier": "com.apple.platform.appletvsimulator", "runtimeIdentifier": f"{rt}tvOS-27-0"}}
+        plain: list[str] = []
+        rooted: list[str] = []
+        monkeypatch.setattr(script, "simctl", lambda *args: json.dumps(runtimes))
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, timeout: (plain.append(args[2]) or (1, "denied")))
+        monkeypatch.setattr(script, "sudo_simctl", lambda *args: (rooted.append(args[2]) or (0 if args[2] == "O" else 1, "no")))
+        assert script.trim_runtimes() == 0
+        assert sorted(plain) == ["O", "T"] and sorted(rooted) == ["O", "T"]
+        out = capsys.readouterr().out
+        assert "deleted 1 of 2" in out and "not deleted: " in out
+
+    def test_a_listing_that_will_not_parse_deletes_nothing(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(script, "simctl", lambda *args: "not json")
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, **kwargs: pytest.fail("nothing known, nothing deleted"))
+        assert script.trim_devices() == 0 and script.trim_runtimes() == 0
+
+    def test_the_trim_steps_run_from_the_runner_flags(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setattr(script, "trim_devices", lambda: 11)
+        monkeypatch.setattr(script, "trim_runtimes", lambda: 12)
+        assert script.XcodeRun.from_argv(["--runner", "--step", "trim-devices"]).setup_step() == 11
+        assert script.XcodeRun.from_argv(["--runner", "--step", "trim-runtimes"]).setup_step() == 12
+
+    def test_sudo_simctl_says_why_it_failed(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        def refuse(*args: Any, **kwargs: Any) -> None:
+            raise OSError("no sudo")
+        monkeypatch.setattr(script.subprocess, "run", refuse)
+        assert script.sudo_simctl("runtime", "delete", "X") == (script.TIMED_OUT_CODE, "no sudo")
+
     def test_a_missing_simulator_fails_the_boot_step(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                                      capsys: pytest.CaptureFixture[str]) -> None:
         monkeypatch.setattr(script, "simctl", lambda *args: "")
@@ -2012,7 +2083,21 @@ class TestWorkflowLimits:
                                                "- name: First simulator call", "- name: Show the runner's setup")]
         assert order == sorted(order)
         assert "time xcrun simctl list -j devices > /dev/null" in text
-        assert self.limits("First simulator call") == (5, 5)
+        assert self.limits("First simulator call") == (3, 3)
+
+    def test_unused_simulators_and_runtimes_go_before_the_build_each_in_its_own_timed_step(self) -> None:
+        text  = self.WORKFLOW.read_text(encoding="utf-8")
+        names = ("- name: First simulator call", "- name: Delete the simulators the tests do not use",
+                 "- name: Delete the simulator runtimes the tests do not use", "- name: Show the runner's setup",
+                 "- name: Build with no simulator")
+        order = [text.index(name) for name in names]
+        assert order == sorted(order)
+        for name, step in ("Delete the simulators the tests do not use", "trim-devices"), \
+                          ("Delete the simulator runtimes the tests do not use", "trim-runtimes"):
+            block = text[text.index(f"- name: {name}"):].split("\n\n")[0]
+            assert "continue-on-error: true" in block and f"--step {step}" in block
+        assert self.limits("Delete the simulators the tests do not use") == (2, 2)
+        assert self.limits("Delete the simulator runtimes the tests do not use") == (3, 3)
 
     def test_both_caches_are_saved_even_when_the_run_fails(self) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")

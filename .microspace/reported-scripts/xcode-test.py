@@ -159,7 +159,14 @@ IPAD_RUNNER_DEVICE: str              = "iPad Air 11-inch (M4)"
 # a GitHub Actions run: the runner is the only build tool, so it skips the build queue; the runs are unsigned
 RUNNER_ENV:      str                 = "GITHUB_ACTIONS"
 # the steps a GitHub run's own workflow steps do one by one (--step), so each shows its own time and output
-RUNNER_STEPS:    tuple[str, ...]     = ("project", "boot", "simulator", "machine", "generic-build")
+RUNNER_STEPS:    tuple[str, ...]     = ("project", "boot", "simulator", "machine", "generic-build", "trim-devices",
+                                          "trim-runtimes")
+# the simulators the runner keeps (011909): the suites' iPhone and the ipad class's iPad, on the latest iOS runtime
+TRIM_KEEP_DEVICES: tuple[str, ...]   = (DEFAULT_DEVICE, IPAD_RUNNER_DEVICE)
+IOS_PLATFORM:    str                 = "com.apple.platform.iphonesimulator"
+# each delete's limit, and the step's budget for starting more
+TRIM_CALL_TIMEOUT: int               = 60
+TRIM_BUDGET:     Seconds             = 100.0
 # the runner's hang hunt (011909): a sample of the machine's load every SAMPLE_EVERY, and after SILENCE_SAMPLE_AFTER of no
 # xcodebuild output one `sample` of its stack for SAMPLE_SECONDS; the generic build has no simulator to boot
 SAMPLE_EVERY:        Seconds         = 30.0
@@ -541,6 +548,10 @@ class XcodeRun:
             return generate_project(self.root)
         if self.step == "machine":
             return self.machine_size()
+        if self.step == "trim-devices":
+            return trim_devices()
+        if self.step == "trim-runtimes":
+            return trim_runtimes()
         if self.step == "generic-build":
             print("phase: building with no simulator", flush=True)
             return self.run_xcodebuild()
@@ -1057,6 +1068,86 @@ def start_boot(destination: str) -> int:
         simctl("boot", udid)
     print(f"simulator {destination} ({udid}) is starting", flush=True)
     return 0
+
+
+def ios_version(runtime: str) -> tuple[int, ...] | None:
+    """
+    The iOS version in a runtime identifier (`...SimRuntime.iOS-27-0` is (27, 0)); None for tvOS, watchOS and the rest.
+    """
+    found = re.search(r"\.iOS-(\d+(?:-\d+)*)$", runtime)
+    return tuple(int(part) for part in found.group(1).split("-")) if found else None
+
+
+def trim_devices() -> int:
+    """
+    Delete every simulator device but the suites' two (TRIM_KEEP_DEVICES) on the latest iOS runtime: on the runner image
+    CoreSimulator walks each device's runtime tree, and the load of that walk starved the tests (011909, runner-images
+    #15247). Each delete has its own limit and the step its own budget; a failure is said, never fatal.
+    """
+    started = time.perf_counter()
+    try:
+        listing = json.loads(simctl("list", "devices", "available", "--json") or "{}").get("devices", {})
+    except json.JSONDecodeError:
+        listing = {}
+    versions = {runtime: version for runtime in listing if (version := ios_version(runtime))}
+    latest = max(versions, key=versions.__getitem__, default=None)
+    doomed = [(device["udid"], device["name"], runtime) for runtime, devices in listing.items() for device in devices
+              if not (runtime == latest and device["name"] in TRIM_KEEP_DEVICES)]
+    print(f"phase: {len(doomed)} simulator devices to delete; keeping {', '.join(TRIM_KEEP_DEVICES)} on {latest}", flush=True)
+    deleted = 0
+    for udid, name, runtime in doomed:
+        if time.perf_counter() - started > TRIM_BUDGET:
+            print("phase: no time left for the other deletes", flush=True)
+            break
+        code, out = simctl_checked("delete", udid, timeout=TRIM_CALL_TIMEOUT)
+        deleted += code == 0
+        if code != 0:
+            print(f"not deleted: {name} ({runtime}): {' '.join(out.split())[:120]}", flush=True)
+    print(f"phase: deleted {deleted} of {len(doomed)} simulator devices in {time.perf_counter() - started:.0f} s", flush=True)
+    return 0
+
+
+def trim_runtimes() -> int:
+    """
+    Delete every simulator runtime but the latest iOS one: the tvOS, watchOS and visionOS runtimes and the older iOS ones
+    are not used and add to the walk (011909). Tried plainly, then with `sudo -n`; a failure is said, never fatal.
+    """
+    started = time.perf_counter()
+    try:
+        runtimes = json.loads(simctl("runtime", "list", "-j") or "{}")
+    except json.JSONDecodeError:
+        runtimes = {}
+    ios = {key: version for key, found in runtimes.items()
+           if found.get("platformIdentifier") == IOS_PLATFORM
+           and (version := ios_version(found.get("runtimeIdentifier", "")))}
+    latest = max(ios, key=ios.__getitem__, default=None)
+    doomed = [(key, found.get("runtimeIdentifier", "?")) for key, found in runtimes.items() if key != latest]
+    print(f"phase: {len(doomed)} simulator runtimes to delete; keeping {latest and runtimes[latest].get('runtimeIdentifier')}", flush=True)
+    deleted = 0
+    for key, name in doomed:
+        if time.perf_counter() - started > TRIM_BUDGET:
+            print("phase: no time left for the other deletes", flush=True)
+            break
+        code, out = simctl_checked("runtime", "delete", key, timeout=TRIM_CALL_TIMEOUT)
+        if code != 0:
+            code, out = sudo_simctl("runtime", "delete", key)
+        deleted += code == 0
+        if code != 0:
+            print(f"not deleted: {name}: {' '.join(out.split())[:120]}", flush=True)
+    print(f"phase: deleted {deleted} of {len(doomed)} simulator runtimes in {time.perf_counter() - started:.0f} s", flush=True)
+    return 0
+
+
+def sudo_simctl(*args: str) -> tuple[int, str]:
+    """
+    simctl as root, without a password prompt; the runner allows it, anywhere else it fails and says so.
+    """
+    try:
+        proc = subprocess.run(["sudo", "-n", "xcrun", "simctl", *args], capture_output=True, text=True, errors="replace",
+                              timeout=TRIM_CALL_TIMEOUT)
+    except (subprocess.TimeoutExpired, OSError) as error:
+        return TIMED_OUT_CODE, str(error)
+    return proc.returncode, proc.stdout + proc.stderr
 
 
 def first_device(name: str) -> UDID | None:

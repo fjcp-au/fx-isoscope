@@ -2553,6 +2553,7 @@ class TestBeforeTheBoot:
         assert not script.XcodeRun.from_argv(["--runner", *args]).projectless
 
     @pytest.mark.parametrize("args", [["--step", "boot"], ["--step", "simulator", "--suite", "unit"], ["--step", "machine"],
+                                      ["--step", "trim-devices"], ["--step", "trim-runtimes"],
                                       ["--action", "test-without-building"]])
     def test_main_needs_no_scopekit_for_the_tests_jobs_steps(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                                               tmp_path: Path, capsys: pytest.CaptureFixture[str],

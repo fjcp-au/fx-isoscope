@@ -285,6 +285,17 @@ class TestArguments:
         argv = argv_of(script, "--only", "FXIsoscopeUITests/AgentUITests,FXIsoscopeUITests/StatesUITests")
         assert argv[-2:] == ["-only-testing:FXIsoscopeUITests/AgentUITests", "-only-testing:FXIsoscopeUITests/StatesUITests"]
 
+    def test_only_the_ipad_class_runs_on_the_ipad(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]) -> None:
+        # a run on the iPhone skips every test of the class and reports success (run 52320550123)
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        run = script.XcodeRun.from_argv(["--runner", "--only", f"FXIsoscopeUITests/{script.IPAD_CLASS}"])
+        assert run.device == script.IPAD_RUNNER_DEVICE
+        assert script.XcodeRun.from_argv(["--only", f"FXIsoscopeUITests/{script.IPAD_CLASS}"]).device == script.IPAD_DEVICE
+        assert script.XcodeRun.from_argv(["--runner", "--only", "FXIsoscopeUITests/AgentUITests"]).device == script.DEFAULT_DEVICE
+        with pytest.raises(SystemExit):
+            script.XcodeRun.from_argv(["--only", f"FXIsoscopeUITests/{script.IPAD_CLASS},FXIsoscopeUITests/AgentUITests"])
+        assert "run it alone" in capsys.readouterr().err
+
     def test_parallel_runs_on_clones(self, script: ModuleType) -> None:
         argv = argv_of(script, "--suite", "ui-2", "--parallel", "3")
         at = argv.index("-parallel-testing-enabled")

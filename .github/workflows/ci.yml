@@ -83,6 +83,13 @@ jobs:
         timeout-minutes: 2
         run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step machine
 
+      # 011909: Spotlight indexes every file the build writes, on 3 CPUs and 7 GB that is load the tests cannot spare;
+      # a failure here changes nothing the run needs
+      - name: Stop Spotlight indexing
+        timeout-minutes: 1
+        continue-on-error: true
+        run: sudo -n mdutil -a -i off
+
       # 011909: a cache of the simulators' device set after a first start, so a later run skips that start's set-up;
       # restored before any simctl call, since the first call starts CoreSimulator. Saved at the job's end, pass or fail
       - name: Key for the simulator cache

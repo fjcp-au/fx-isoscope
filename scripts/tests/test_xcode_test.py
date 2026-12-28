@@ -1313,6 +1313,23 @@ class TestPosterBoard:
         assert script.start_boot("iPhone 18 Pro") == 0
         assert ("boot", "U1") not in calls
 
+    def test_unused_services_are_switched_off_one_short_call_each(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                                  capsys: pytest.CaptureFixture[str]) -> None:
+        calls: list[tuple[tuple[str, ...], int]] = []
+        monkeypatch.setattr(script, "first_device", lambda destination: "U1")
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, timeout: (calls.append((args, timeout)) or (1, "no such")))
+        script.quiet_services("iPhone 18 Pro")
+        assert {timeout for _, timeout in calls} == {script.QUIET_TIMEOUT}
+        for label in script.QUIET_SERVICES:
+            assert (("spawn", "U1", "launchctl", "disable", f"system/{label}"), script.QUIET_TIMEOUT) in calls
+            assert (("spawn", "U1", "launchctl", "bootout", f"system/{label}"), script.QUIET_TIMEOUT) in calls
+        assert "switched off" in capsys.readouterr().out
+
+    def test_no_simulator_means_no_services_to_switch_off(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(script, "first_device", lambda destination: None)
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, **kwargs: pytest.fail("no simulator, no call"))
+        script.quiet_services("iPhone 18 Pro")
+
     def test_a_missing_simulator_fails_the_boot_step(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                                      capsys: pytest.CaptureFixture[str]) -> None:
         monkeypatch.setattr(script, "simctl", lambda *args: "")
@@ -1978,6 +1995,12 @@ class TestWorkflowLimits:
         assert "id: shutdown" in text and "steps.shutdown.outcome == 'success'" in save
         assert text.index("- name: Shut the simulators down") < text.index("- name: Save the simulators")
         assert "if: always()" in text[text.index("- name: Shut the simulators down"):].split("\n\n")[0]
+
+    def test_spotlight_is_stopped_early_and_its_failure_is_allowed(self) -> None:
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        step = text[text.index("- name: Stop Spotlight indexing"):].split("\n\n")[0]
+        assert "continue-on-error: true" in step and "mdutil -a -i off" in step
+        assert text.index("Stop Spotlight indexing") < text.index("- name: Build with no simulator")
 
     def test_the_job_outlasts_its_steps(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")

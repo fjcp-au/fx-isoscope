@@ -181,7 +181,14 @@ LOAD_COMMANDS:   tuple[tuple[str, ...], ...] = (
     ("top", "-l", "1", "-n", "10", "-o", "mem"),
     ("memory_pressure",),
     ("ps", "-Ao", "pid,pcpu,rss,etime,comm", "-r"),
+    ("ps", "-Ao", "pid,pcpu,rss,etime,comm", "-m"),
 )
+# services of the simulator's iOS that unit tests never use: on the 7 GB runner the run 52238001904 had no memory left
+# and a load of 500 with the tests step silent, so a runner run switches these off once the simulator has booted
+QUIET_SERVICES:  tuple[str, ...]     = ("com.apple.amsengagementd", "com.apple.promotedcontentd",
+                                        "com.apple.amsondevicestoraged", "com.apple.passd",
+                                        "com.apple.mediaanalysisd", "com.apple.photoanalysisd")
+QUIET_TIMEOUT:   int                 = 20
 LOAD_LINES:      int                 = 25
 # the runner has 3 CPUs and 7 GB: its first diagnostic run (011909) showed a load of 77 and no memory left, so xcodebuild
 # runs fewer jobs at once, and the build with no simulator makes arm64 only (a generic destination builds every arch)
@@ -544,6 +551,7 @@ class XcodeRun:
         print(f"phase: waiting for the simulator {self.device} to finish booting", flush=True)
         if silence_posterboard(self.device) is False:
             return SIMULATOR_NOT_READY_CODE
+        quiet_services(self.device)
         print(f"phase: simulator ready ({self.device})", flush=True)
         return 0
 
@@ -993,6 +1001,19 @@ def silence_posterboard(destination: str) -> bool:
     simctl("spawn", udid, "launchctl", "bootout", "system/com.apple.PosterBoard")
     print(f"PosterBoard disabled in {destination}")
     return True
+
+
+def quiet_services(destination: str) -> None:
+    """
+    Switch off the services in QUIET_SERVICES in the booted destination, each call with its own short limit and none
+    able to fail the run: a service that is not there answers with an error, which is no matter.
+    """
+    if (udid := first_device(destination)) is None:
+        return
+    for label in QUIET_SERVICES:
+        simctl_checked("spawn", udid, "launchctl", "disable", f"system/{label}", timeout=QUIET_TIMEOUT)
+        simctl_checked("spawn", udid, "launchctl", "bootout", f"system/{label}", timeout=QUIET_TIMEOUT)
+    print(f"phase: switched off {len(QUIET_SERVICES)} simulator services the tests do not use", flush=True)
 
 
 def start_boot(destination: str) -> int:

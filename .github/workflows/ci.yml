@@ -338,9 +338,14 @@ jobs:
         timeout-minutes: 6
         continue-on-error: true
         run: |
+          exec > >(tee build/calm.log) 2>&1
           udid=$(xcrun simctl list devices booted | grep -Eo '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}' | head -n 1)
           echo "booted simulator: ${udid:-none}"
           echo "load before: $(sysctl -n vm.loadavg)"
+          echo "== the simulator's jobs before =="
+          [ -n "$udid" ] && xcrun simctl spawn "$udid" launchctl list | awk '{print $3}' | sort | head -n 400
+          echo "== top by CPU before =="
+          ps -Ao pid,pcpu,rss,comm -r | head -n 25 | cut -c1-200
           for service in com.apple.ReportCrash.Root com.apple.ReportCrash.Self com.apple.ReportCrash.SafetyNet \
                          com.apple.spindump_agent com.apple.spindump com.apple.crashreportcopymobile; do
             sudo -n launchctl disable system/$service 2>&1 | head -n 1 || true
@@ -366,7 +371,18 @@ jobs:
             sleep 10
           done
           echo "load after: $(sysctl -n vm.loadavg)"
-          ps -Ao pid,pcpu,rss,comm -r | head -n 12 | cut -c1-160
+          ps -Ao pid,pcpu,rss,comm -r | head -n 25 | cut -c1-200
+          echo "== the simulator's jobs after =="
+          [ -n "$udid" ] && xcrun simctl spawn "$udid" launchctl list | awk '{print $3}' | sort | head -n 400
+
+      - name: Keep what the calm-down step printed
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: calm-${{ inputs.suite }}
+          path: fx-isoscope/build/calm.log
+          if-no-files-found: ignore
+          retention-days: 7
 
       - name: Run the tests
         timeout-minutes: ${{ inputs.filter != '' && 16 || 30 }}

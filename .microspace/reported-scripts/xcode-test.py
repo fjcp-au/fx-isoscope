@@ -1015,30 +1015,36 @@ def simctl_checked(*args: str, env: dict[str, str] | None = None) -> tuple[int, 
     """
     simctl's exit code and output, for the steps whose failure must be said.
     """
-    try:
-        proc = subprocess.run(["xcrun", "simctl", *args], capture_output=True, text=True, errors="replace",
-                              timeout=SIMCTL_TIMEOUT, env=env)
-    except subprocess.TimeoutExpired:
+    proc = run_simctl(args, env)
+    if proc is None:
         return TIMED_OUT_CODE, f"no answer within {SIMCTL_TIMEOUT} s"
     return proc.returncode, proc.stdout + proc.stderr
 
 
 def simctl(*args: str) -> str:
     """
-    simctl's output when it succeeds. A call that takes SLOW_SIMCTL or more, or gets no answer, says so, with the
-    machine's load after a silent one: on a starved runner each call can stall for its whole limit (011909).
+    simctl's output when it succeeds.
+    """
+    proc = run_simctl(args, None)
+    return proc.stdout if proc is not None and proc.returncode == 0 else ""
+
+
+def run_simctl(args: tuple[str, ...], env: dict[str, str] | None) -> subprocess.CompletedProcess[str] | None:
+    """
+    One simctl call, or None when it gets no answer. A call that takes SLOW_SIMCTL or more, or gets no answer, says so,
+    with the machine's load after a silent one: on a starved runner each call can stall for its whole limit (011909).
     """
     started = time.monotonic()
     try:
         proc = subprocess.run(["xcrun", "simctl", *args], capture_output=True, text=True, errors="replace",
-                              timeout=SIMCTL_TIMEOUT)
+                              timeout=SIMCTL_TIMEOUT, env=env)
     except subprocess.TimeoutExpired:
         print(f"simctl {' '.join(args[:2])}: no answer within {SIMCTL_TIMEOUT} s\n{load_sample()}", flush=True)
-        return ""
+        return None
     took = time.monotonic() - started
     if took >= SLOW_SIMCTL:
         print(f"simctl {' '.join(args[:2])}: {took:.0f} s (exit {proc.returncode})", flush=True)
-    return proc.stdout if proc.returncode == 0 else ""
+    return proc
 
 
 @dataclass

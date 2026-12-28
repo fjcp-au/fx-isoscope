@@ -843,6 +843,26 @@ class TestSimulators:
         assert f"simctl bootstatus X: no answer within {script.SIMCTL_TIMEOUT} s" in said
         assert "== load ==" in said
 
+    def test_simctl_checked_reports_a_stall_like_simctl(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                        capsys: pytest.CaptureFixture[str]) -> None:
+        def run(argv: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+            raise subprocess.TimeoutExpired(argv, 1)
+
+        monkeypatch.setattr(script.subprocess, "run", run)
+        monkeypatch.setattr(script, "load_sample", lambda: "== load ==\n")
+        assert script.simctl_checked("create", "X") == (script.TIMED_OUT_CODE, f"no answer within {script.SIMCTL_TIMEOUT} s")
+        said = capsys.readouterr().out
+        assert "simctl create X: no answer" in said and "== load ==" in said
+
+    def test_simctl_checked_says_a_slow_call(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                             capsys: pytest.CaptureFixture[str]) -> None:
+        clock = iter([0.0, 11.0])
+        monkeypatch.setattr(script.time, "monotonic", lambda: next(clock))
+        monkeypatch.setattr(script.subprocess, "run",
+                            lambda argv, **kwargs: subprocess.CompletedProcess(argv, 1, "o", "e"))
+        assert script.simctl_checked("delete", "X") == (1, "oe")
+        assert "simctl delete X: 11 s (exit 1)" in capsys.readouterr().out
+
     @pytest.mark.parametrize(("took", "says"), [(1.0, False), (11.0, True)])
     def test_only_a_slow_simctl_is_said(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                         capsys: pytest.CaptureFixture[str], took: float, says: bool) -> None:

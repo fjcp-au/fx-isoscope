@@ -172,12 +172,12 @@ TRIM_RUNTIMES_BUDGET: Seconds        = 150.0
 # the runner's hang hunt (011909): a sample of the machine's load every SAMPLE_EVERY, and after SILENCE_SAMPLE_AFTER of no
 # xcodebuild output one `sample` of its stack for SAMPLE_SECONDS; the generic build has no simulator to boot
 SAMPLE_EVERY:        Seconds         = 30.0
-SILENCE_SAMPLE_AFTER: Seconds        = 300.0
-SAMPLE_SECONDS:  int                 = 30
+SILENCE_SAMPLE_AFTER: Seconds        = 120.0
+SAMPLE_SECONDS:  int                 = 5
 # each load command's limit, and the stack sample's (SAMPLE_SECONDS of sampling, then its write); a sample is skipped when the
 # deadline is nearer than its worst case, so the script's own timeout message and log always come first
 LOAD_TIMEOUT:    Seconds             = 10.0
-SAMPLE_TIMEOUT:  Seconds             = 45.0
+SAMPLE_TIMEOUT:  Seconds             = 15.0
 SAMPLE_FILE:     str                 = "build/xcodebuild.sample.txt"
 GENERIC_DESTINATION: str             = "generic/platform=iOS Simulator"
 MACHINE_COMMANDS: tuple[tuple[str, ...], ...] = (
@@ -187,6 +187,10 @@ MACHINE_COMMANDS: tuple[tuple[str, ...], ...] = (
     ("top", "-l", "1", "-n", "15", "-o", "mem"),
     ("df", "-h"),
 )
+# vm_stat's paging counters: a rise in the swap or the page-outs between two samples shows memory starvation
+# (free memory alone proves nothing on macOS, where spare memory holds the file cache)
+VM_COUNTERS:     tuple[str, ...]     = ("Pageins", "Pageouts", "Swapins", "Swapouts")
+VM_LAST:         dict[str, int]      = {}
 LOAD_COMMANDS:   tuple[tuple[str, ...], ...] = (
     ("top", "-l", "1", "-n", "10", "-o", "mem"),
     ("memory_pressure",),
@@ -587,8 +591,11 @@ class XcodeRun:
         print(f"phase: waiting for the simulator {self.device} to finish booting", flush=True)
         if silence_posterboard(self.device) is False:
             return SIMULATOR_NOT_READY_CODE
+        booted_at = time.perf_counter()
+        print(f"phase: booted in {round(booted_at - started)} s", flush=True)
         quiet_services(self.device, started + BOOT_WAIT, patterns=self.unit_only)
-        print(f"phase: simulator ready ({self.device})", flush=True)
+        print(f"phase: services took {round(time.perf_counter() - booted_at)} s", flush=True)
+        print(f"phase: simulator ready ({self.device}) after {round(time.perf_counter() - started)} s", flush=True)
         return 0
 
     @property
@@ -788,12 +795,35 @@ def append_log(root: Path, text: str) -> None:
         out.write(text if text.endswith("\n") else text + "\n")
 
 
+def vm_counts(vm_stat: str) -> dict[str, int]:
+    """
+    The paging counters in a `vm_stat` listing (`Swapouts:   123.`).
+    """
+    found: dict[str, int] = {}
+    for line in vm_stat.splitlines():
+        name, _, value = line.partition(":")
+        if name.strip() in VM_COUNTERS and (digits := value.strip().rstrip(".")).isdigit():
+            found[name.strip()] = int(digits)
+    return found
+
+
+def memory_sample() -> str:
+    """
+    The swap in use, and how far each paging counter has moved since the last sample.
+    """
+    counts = vm_counts(capture(("vm_stat",)))
+    swap   = capture(("sysctl", "vm.swapusage")).splitlines()[1:2]
+    moved  = " ".join(f"{name.lower()} +{value - VM_LAST[name]}" for name, value in counts.items() if name in VM_LAST)
+    VM_LAST.update(counts)
+    return "== memory ==\n" + "\n".join(swap) + f"\nsince the last sample: {moved or 'first sample'}\n"
+
+
 def load_sample() -> str:
     """
-    The machine's load now: the top memory users, the memory pressure and the busiest processes.
+    The machine's load now: the memory's swap and paging, the top memory users, the memory pressure and the busiest processes.
     """
     parts = (capture(argv).splitlines()[: LOAD_LINES + 1] for argv in LOAD_COMMANDS)
-    return "== load ==\n" + "\n".join("\n".join(lines) for lines in parts) + "\n"
+    return memory_sample() + "== load ==\n" + "\n".join("\n".join(lines) for lines in parts) + "\n"
 
 
 def stack_sample(pid: int, sample_file: Path) -> str:
@@ -1086,6 +1116,7 @@ def quiet_services(destination: str, deadline: float, patterns: bool = False) ->
     deadline (a perf_counter time, the wait's end), so the step's own limit still comes after it.
     """
     if (udid := first_device(destination)) is None:
+        print(f"phase: no simulator named {destination}, no services to switch off", flush=True)
         return
     if (left := int(deadline - time.perf_counter())) < 1:
         print("phase: no time left, the service calls skipped", flush=True)
@@ -1102,7 +1133,8 @@ def quiet_services(destination: str, deadline: float, patterns: bool = False) ->
         if left < 1:
             print(f"phase: no time left, {len(calls) - done} of {len(calls)} service calls skipped", flush=True)
             return
-        simctl_checked("spawn", udid, "launchctl", verb, label, timeout=min(QUIET_TIMEOUT, left))
+        code, _ = simctl_checked("spawn", udid, "launchctl", verb, label, timeout=min(QUIET_TIMEOUT, left))
+        print(f"service {verb} {label}: exit {code}", flush=True)
     print(f"phase: tried to switch off {len(found) + len(QUIET_SERVICES)} simulator services the tests do not use: "
           f"{' '.join(found)}", flush=True)
 

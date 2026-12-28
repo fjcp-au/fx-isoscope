@@ -151,12 +151,13 @@ jobs:
       - name: Build the app and the tests
         timeout-minutes: ${{ inputs.filter != '' && 16 || 30 }}
         env:
+          SUITE: ${{ inputs.suite }}
           FILTER: ${{ inputs.filter }}
         run: |
           if [ -n "$FILTER" ]; then
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 15 --step generic-build --action build-for-testing --only "$FILTER"
           else
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step generic-build --action build-for-testing
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step generic-build --action build-for-testing --suite "$SUITE"
           fi
 
       # 011909: run 52258386690 starved before its first test (load 276 to 441, 65 MB free, the CoreSimulator volume

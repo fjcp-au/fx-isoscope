@@ -1325,7 +1325,9 @@ class TestPosterBoard:
         for label in script.QUIET_SERVICES:
             assert (("spawn", "U1", "launchctl", "disable", f"system/{label}"), script.QUIET_TIMEOUT) in calls
             assert (("spawn", "U1", "launchctl", "bootout", f"system/{label}"), script.QUIET_TIMEOUT) in calls
-        assert "tried to switch off" in capsys.readouterr().out
+        out = capsys.readouterr().out
+        assert "tried to switch off" in out
+        assert "service disable system/com.apple.passd: exit 1" in out and "service bootout system/com.apple.passd: exit 1" in out
 
     def test_no_simulator_means_no_services_to_switch_off(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(script, "first_device", lambda destination: None)
@@ -1868,7 +1870,23 @@ class TestDiagnostics:
         monkeypatch.setattr(script, "capture", lambda argv: f"$ {argv[0]}\n" + "row\n" * 100)
         text = script.load_sample()
         assert all(f"$ {argv[0]}" in text for argv in script.LOAD_COMMANDS)
-        assert text.count("row") == len(script.LOAD_COMMANDS) * script.LOAD_LINES
+        assert text.count("row") == len(script.LOAD_COMMANDS) * script.LOAD_LINES + 1, "and the swap line"
+
+    def test_a_load_sample_shows_the_swap_and_how_far_paging_moved(self, script: ModuleType,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(script, "VM_LAST", {})
+        answers = iter(("Pages free: 5.\nPageouts: 10.\nSwapouts: 4.\nSwapins: 0.\n", "Pageouts: 25.\nSwapouts: 9.\nSwapins: 0.\n"))
+
+        def capture(argv: tuple[str, ...]) -> str:
+            if argv[0] == "vm_stat":
+                return f"$ vm_stat\n{next(answers)}"
+            return f"$ {' '.join(argv)}\nvm.swapusage: total = 1024.00M  used = 300.00M\n"
+
+        monkeypatch.setattr(script, "capture", capture)
+        assert "first sample" in script.memory_sample()
+        second = script.memory_sample()
+        assert "used = 300.00M" in second and "pageouts +15" in second and "swapouts +5" in second
+        assert "swapins +0" in second and "pageins" not in second
 
     def test_stack_sample_reads_the_file_sample_wrote(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                                       tmp_path: Path) -> None:
@@ -2227,6 +2245,13 @@ class TestWorkflowLimits:
     def test_a_suite_step_outlasts_the_scripts_own_limit(self, script: ModuleType) -> None:
         for step in ("Build the app and the tests", "Run the tests"):
             assert self.limits(step)[1] > script.RUN_TIMEOUT // 60
+
+    def test_the_build_and_the_tests_name_the_same_suite_or_class(self) -> None:
+        text  = self.WORKFLOW.read_text(encoding="utf-8")
+        build = text[text.index("- name: Build the app and the tests"):].split("\n\n")[0]
+        tests = text[text.index("- name: Run the tests"):].split("\n\n")[0]
+        for step in (build, tests):
+            assert 'SUITE: ${{ inputs.suite }}' in step and '--only "$FILTER"' in step and '--suite "$SUITE"' in step
 
     def test_there_is_one_build_and_the_tests_run_from_it(self) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")

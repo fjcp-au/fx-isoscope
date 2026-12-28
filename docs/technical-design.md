@@ -919,11 +919,12 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
         - changed: it adds `-disableAutomaticPackageResolution -skipPackageUpdates`, since the build for testing has resolved the packages already
     - a quieter runner for the tests (run 52238001904: the tests step was killed at 5 min with no test printed)
         - seen: with the simulator booted, load stayed near 500, 97 MB of memory were free and the machine was swapping
-        - changed: a step stops Spotlight indexing (`mdutil`, failure allowed), and `--step simulator` switches off simulator services the tests never use (`QUIET_SERVICES`, one short call each, failures ignored)
+        - changed: a step stops Spotlight indexing (`mdutil`, failure allowed), and `--step simulator` switches off simulator services the tests never use (`QUIET_SERVICES`, one short call each, failures ignored, the calls stopping at the wait's deadline)
         - changed: the load sample also lists the processes by memory, to name what is left
     - the run's deadline (`RUN_TIMEOUT`) counts from the script's own start when there is no build queue, so the setup before xcodebuild counts too; a kill for it names the phase it stopped in, and the heartbeat names the current phase
     - `ci.yml` runs the run as separate workflow steps, each with its own `timeout-minutes` (135817), so a hang shows where it is
         - the runner's setup listing (Xcode version, runtimes, devices)
+        - a step that prints why the simulators are saved or not (the cache hit, the wait's and the shutdown's outcome)
         - `--runner --step project`: generate the project
         - `--runner --step simulator`: boot the suite's simulator
         - `--runner --action build-for-testing`, then `--runner --action test-without-building`

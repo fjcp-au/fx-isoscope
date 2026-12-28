@@ -195,6 +195,17 @@ jobs:
         continue-on-error: true
         run: xcrun simctl shutdown all
 
+      # 011909: run 52238001904 skipped the save below although the wait and the shutdown passed; this shows the values it tests
+      - name: Show why the simulators are saved or not
+        timeout-minutes: 1
+        if: always()
+        continue-on-error: true
+        env:
+          HIT: ${{ steps.simcache.outputs.cache-hit }}
+          BOOTED: ${{ steps.booted.outcome }}
+          SHUTDOWN: ${{ steps.shutdown.outcome }}
+        run: echo "cache-hit='$HIT' booted='$BOOTED' shutdown='$SHUTDOWN'"
+
       - name: Save the simulators
         timeout-minutes: 3
         if: always() && steps.simcache.outputs.cache-hit != 'true' && steps.booted.outcome == 'success' && steps.shutdown.outcome == 'success'

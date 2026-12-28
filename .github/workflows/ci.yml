@@ -36,7 +36,7 @@ concurrency:
 jobs:
   test:
     runs-on: xcode-27
-    timeout-minutes: 115
+    timeout-minutes: 110
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
       # so the steps' output shows as it is written, not when a buffer fills
@@ -143,6 +143,7 @@ jobs:
 
       - name: Wait for the simulator
         timeout-minutes: 10
+        id: booted
         env:
           SUITE: ${{ inputs.suite }}
           FILTER: ${{ inputs.filter }}
@@ -178,17 +179,23 @@ jobs:
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action test-without-building --suite "$SUITE"
           fi
 
-      # the script shuts its simulators down before it ends, so the device set is quiet here
+      # a step killed at its limit may not have shut its simulators down, so shut them all down before the save;
+      # only a device that finished its first start (the wait step passed) is saved, since a saved cache is never replaced
+      - name: Shut the simulators down
+        timeout-minutes: 1
+        if: always()
+        run: xcrun simctl shutdown all || true
+
       - name: Save the simulators
-        timeout-minutes: 5
-        if: always() && steps.simcache.outputs.cache-hit != 'true'
+        timeout-minutes: 4
+        if: always() && steps.simcache.outputs.cache-hit != 'true' && steps.booted.outcome == 'success'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/Library/Developer/CoreSimulator/Devices
           key: ${{ steps.simkey.outputs.key }}
 
       - name: Save the build
-        timeout-minutes: 5
+        timeout-minutes: 4
         if: always() && steps.derived.outputs.cache-hit != 'true'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

@@ -1964,8 +1964,17 @@ class TestWorkflowLimits:
         for name in ("Save the simulators", "Save the build"):
             step = text[text.index(f"- name: {name}"):].split("\n\n")[0]
             assert "if: always() && steps." in step and "cache-hit != 'true'" in step
-            assert self.limits(name) == (5, 5)
+            assert self.limits(name) == (4, 4)
         assert text.index("- name: Save the simulators") > text.index("- name: Run the tests")
+
+    def test_only_a_simulator_that_finished_starting_is_saved_after_a_shutdown_of_all(self) -> None:
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        wait = text[text.index("- name: Wait for the simulator"):].split("\n\n")[0]
+        save = text[text.index("- name: Save the simulators"):].split("\n\n")[0]
+        assert "id: booted" in wait and "steps.booted.outcome == 'success'" in save
+        assert "run: xcrun simctl shutdown all" in text
+        assert text.index("- name: Shut the simulators down") < text.index("- name: Save the simulators")
+        assert "if: always()" in text[text.index("- name: Shut the simulators down"):].split("\n\n")[0]
 
     def test_the_job_outlasts_its_steps(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")

@@ -4,7 +4,9 @@ import Foundation
 /// tests drive.
 enum DemoWindows {
   static let air = DemoHarness.Mac(id: "demo-air", name: "Sam's MacBook Air")
-  static let mini = DemoHarness.Mac(id: "demo-mini", name: "Mac mini")
+  /// Macs list by name, and the first window opens first: "Studio Mac mini" sorts after
+  /// "Sam's MacBook Air", so fx-agents (the Air's) is the window the app opens on.
+  static let mini = DemoHarness.Mac(id: "demo-mini", name: "Studio Mac mini")
   /// A pairing link with this token is refused, as a stale QR code's is.
   static let refusedToken = "expired"
 

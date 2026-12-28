@@ -1596,3 +1596,24 @@ class TestSimulatorLock:
         monkeypatch.setattr(script.XcodeRun, "execute_locked", probe)
         assert script.XcodeRun.from_argv(["--action", action, "--item", "none"]).execute() == 0
         assert seen == [held]
+
+
+class TestWorkflowLimits:
+    """
+    ci.yml's step limits sit above the script's own, so the script's timeout message and log come first.
+    """
+
+    WORKFLOW: Path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
+
+    @pytest.mark.parametrize("step", ["Build for testing", "Run the tests"])
+    def test_a_step_outlasts_the_scripts_own_limit(self, script: ModuleType, step: str) -> None:
+        text  = self.WORKFLOW.read_text(encoding="utf-8")
+        found = re.search(rf"- name: {step}\n\s+timeout-minutes: (\d+)", text)
+        assert found, f"no timeout-minutes on the step {step}"
+        assert int(found.group(1)) > script.RUN_TIMEOUT // 60
+
+    def test_the_job_outlasts_its_steps(self) -> None:
+        text  = self.WORKFLOW.read_text(encoding="utf-8")
+        job   = re.search(r"^    timeout-minutes: (\d+)", text, re.MULTILINE)
+        steps = sum(int(minutes) for minutes in re.findall(r"^        timeout-minutes: (\d+)", text, re.MULTILINE))
+        assert job and int(job.group(1)) > steps

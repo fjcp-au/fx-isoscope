@@ -1442,7 +1442,7 @@ if sys.argv[1] == "hang":
 
 class TestEcho:
     """
-    With echo, a runner's log shows each test's result while xcodebuild runs.
+    With echo, a runner's log shows every xcodebuild line while it runs.
     """
 
     def run(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, echo: bool,
@@ -1467,7 +1467,7 @@ class TestEcho:
             self.run(script, monkeypatch, tmp_path, "hang", True, Looking())
         shown = "".join(seen)
         assert "testOne]' passed" in shown and "testTwo]' failed" in shown and "Executed 2 tests" in shown
-        assert "compiling" not in shown, "only result lines are echoed"
+        assert "compiling" in shown, "every line is echoed, not only the results"
 
     def test_the_whole_output_is_still_returned(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                                 tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

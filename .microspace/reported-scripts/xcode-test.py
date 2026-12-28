@@ -787,7 +787,7 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
                 echo: bool = False, runlog: RunLog | None = None) -> tuple[str, int]:
     """
     Run xcodebuild to its end, unless a SpringBoard crash or the deadline comes first: either kills it.
-    With echo, each result line (RESULT_LINE) and phase change (PHASE_LINES) is printed as xcodebuild writes it, and a
+    With echo, every line xcodebuild writes is printed as it comes, with a line for each phase change (PHASE_LINES), and a
     heartbeat line every HEARTBEAT_EVERY of silence, for a log read while the run goes.
     With echo and a runlog, the log file gets xcodebuild's output at each sample, a load sample every SAMPLE_EVERY and
     one stack sample of xcodebuild after SILENCE_SAMPLE_AFTER of no output from it, each written as it is taken, so a
@@ -842,7 +842,7 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
 @dataclass
 class EchoReader:
     """
-    A thread that reads xcodebuild's output line by line, printing the result lines as they come.
+    A thread that reads xcodebuild's output line by line, printing every line as it comes.
     """
     thread:  threading.Thread
     lines:   list[str]
@@ -863,9 +863,8 @@ class EchoReader:
             for line in stream:
                 lines.append(line)
                 reader.heard = time.monotonic()
-                if RESULT_LINE.match(line):
-                    reader.say(line.rstrip())
-                elif phase := next((said for pattern, said in PHASE_LINES if pattern.match(line)), None):
+                reader.say(line.rstrip())
+                if phase := next((said for pattern, said in PHASE_LINES if pattern.match(line)), None):
                     reader.phase = phase
                     reader.say(f"phase: {phase}")
 

@@ -55,8 +55,9 @@ import sys
 import threading
 import time
 
-from dataclasses import dataclass, field
-from pathlib     import Path
+from collections.abc import Callable
+from dataclasses     import dataclass, field
+from pathlib         import Path
 from typing      import Iterator, Self
 
 from _github import GitHubRun, REFUSED_EXIT
@@ -770,15 +771,36 @@ class RunLog:
     sample_file: Path
     # how many characters of xcodebuild's output are in the log file already
     written:     int = 0
+    lock:        threading.Lock = field(default_factory=threading.Lock)
 
     def add(self, reader: EchoReader, sample: str) -> None:
-        text = reader.text()
-        append_log(self.root, text[self.written:] + sample)
-        self.written = len(text)
+        with self.lock:
+            text = reader.text()
+            append_log(self.root, text[self.written:] + sample)
+            self.written = len(text)
 
     def finish(self, output: str) -> None:
-        append_log(self.root, output[self.written:])
-        self.written = len(output)
+        with self.lock:
+            append_log(self.root, output[self.written:])
+            self.written = len(output)
+
+
+@dataclass
+class Sampler:
+    """
+    Takes a run's samples on a thread of their own, one at a time, so a command that hangs on a starved runner never holds
+    up the watch loop's heartbeat, crash check and deadline.
+    """
+    runlog: RunLog
+    reader: EchoReader
+    thread: threading.Thread | None = None
+
+    def busy(self) -> bool:
+        return self.thread is not None and self.thread.is_alive()
+
+    def start(self, take: Callable[[], str]) -> None:
+        self.thread = threading.Thread(target=lambda: self.runlog.add(self.reader, take()), daemon=True)
+        self.thread.start()
 
 
 def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatch | None,
@@ -797,6 +819,9 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
     reader = EchoReader.start(proc) if echo else None
     next_sample = time.monotonic() + SAMPLE_EVERY if runlog else 0.0
     stack_taken = False
+    sampler = Sampler(runlog, reader) if reader and runlog else None
+    # a short step limit takes its stack sample sooner, so the sample ends before the step's own limit cancels it
+    stack_after = min(SILENCE_SAMPLE_AFTER, RUN_TIMEOUT / 3)
     try:
         while True:
             if reader:
@@ -812,14 +837,15 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
                     pass
             if reader and reader.quiet_for() >= HEARTBEAT_EVERY:
                 reader.beat()
-            if reader and runlog and time.monotonic() >= next_sample:
-                if deadline - time.monotonic() > LOAD_TIMEOUT * len(LOAD_COMMANDS):
-                    runlog.add(reader, load_sample())
-                next_sample = time.monotonic() + SAMPLE_EVERY
-            if (reader and runlog and not stack_taken and reader.silent_for() >= SILENCE_SAMPLE_AFTER
-                    and deadline - time.monotonic() > SAMPLE_SECONDS + SAMPLE_TIMEOUT + LOAD_TIMEOUT):
-                stack_taken = True
-                runlog.add(reader, stack_sample(proc.pid, runlog.sample_file))
+            if sampler and not sampler.busy():
+                if (not stack_taken and reader.silent_for() >= stack_after
+                        and deadline - time.monotonic() > SAMPLE_SECONDS + SAMPLE_TIMEOUT + LOAD_TIMEOUT):
+                    stack_taken = True
+                    sampler.start(lambda: stack_sample(proc.pid, runlog.sample_file))
+                elif time.monotonic() >= next_sample:
+                    if deadline - time.monotonic() > LOAD_TIMEOUT * len(LOAD_COMMANDS):
+                        sampler.start(load_sample)
+                    next_sample = time.monotonic() + SAMPLE_EVERY
             if watch and (crash := watch.first_crash()):
                 return killed(proc, f"error: SpringBoard crashed in the simulator ({crash.name}), so the run was "
                                     f"stopped at its first crash; the shared library cache may be gone: {REPAIR}",

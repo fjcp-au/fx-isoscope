@@ -1590,6 +1590,32 @@ class TestEcho:
         assert code == script.TIMED_OUT_CODE and len(taken) == 1
         assert "== stack ==" in (tmp_path / script.LOG_FILE).read_text(encoding="utf-8")
 
+    def test_the_heartbeat_keeps_coming_while_a_load_command_hangs(self, script: ModuleType,
+                                                                   monkeypatch: pytest.MonkeyPatch, tmp_path: Path,
+                                                                   capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setattr(script, "SAMPLE_EVERY", 0.1)
+        monkeypatch.setattr(script, "HEARTBEAT_EVERY", 0.3)
+        monkeypatch.setattr(script, "LOAD_TIMEOUT", 0.01)
+        monkeypatch.setattr(script, "load_sample", lambda: time.sleep(60) or "== load ==\n")
+        self.run(script, monkeypatch, tmp_path, "hang", True, None, deadline=2.5,
+                 runlog=script.RunLog(tmp_path, tmp_path / "s.txt"))
+        assert capsys.readouterr().out.count("still running") >= 3
+
+    def test_a_short_step_limit_takes_the_stack_sample_in_time(self, script: ModuleType,
+                                                               monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        monkeypatch.setattr(script, "SILENCE_SAMPLE_AFTER", 300.0)
+        monkeypatch.setattr(script, "RUN_TIMEOUT", 3)
+        monkeypatch.setattr(script, "WATCH_EVERY", 0.1)
+        for name in ("SAMPLE_SECONDS", "SAMPLE_TIMEOUT", "LOAD_TIMEOUT"):
+            monkeypatch.setattr(script, name, 0.1)
+        taken: list[int] = []
+        monkeypatch.setattr(script, "stack_sample", lambda pid, file: taken.append(pid) or "== stack ==\n")
+        stub = tmp_path / "quiet.py"
+        stub.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+        script.run_watched([sys.executable, "-I", str(stub)], tmp_path, time.monotonic() + 3, None,
+                           echo=True, runlog=script.RunLog(tmp_path, tmp_path / "s.txt"))
+        assert len(taken) == 1, "a third of the limit, not the fixed 300 s"
+
     def test_output_is_not_silence(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.setattr(script, "SILENCE_SAMPLE_AFTER", 60.0)
         monkeypatch.setattr(script, "stack_sample", lambda pid, file: pytest.fail("it was not silent"))

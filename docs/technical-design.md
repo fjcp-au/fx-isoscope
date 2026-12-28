@@ -896,10 +896,14 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
     - the first diagnostic run (011909, run 52219073559) found a starved runner
         - it has 3 CPUs and 7 GB, a load of 77 and no memory left
         - the build was compiling, but slowly
-    - the second run (52222047727) built with no simulator in 8 min, then "Boot the simulator" hit its 10 min limit with no output between the last two lines
+    - the second run (52222047727) built with no simulator in 8 min, then the boot step hit its 10 min limit with no output between the last two lines
         - `simctl` kept silent when a call timed out (`SIMCTL_TIMEOUT` 120 s), so the boot step's calls could each stall unseen
         - a `simctl` call that takes `SLOW_SIMCTL` or more, or gets no answer, now prints a line, with a load sample after a silent one
-        - the machine step also lists the available simulators, to show whether a name matches several devices
+    - four free changes for the simulator's start (Felix, 2026-12-28 15:47; the limits stay)
+        - **start it during the build:** `--step boot` asks for the boot and returns; CoreSimulator's own service finishes it while the no-simulator build runs, and `--step simulator` waits for it after
+        - **cache a started simulator:** `ci.yml` restores `~/Library/Developer/CoreSimulator/Devices` before any `simctl` call, keyed on Xcode's version and the image's, and saves it when the job ends well
+        - **time the first call alone:** the step "First simulator call" runs `simctl list -j devices`, which on macos-26 can take minutes while the runtimes mount
+        - **wait for the full start, on one UDID:** `simctl bootstatus <udid> -b` (`BOOT_WAIT` 540 s) on `first_device`, the first simulator of the name, never the name itself
     - a runner run passes `-jobs 2` (`RUNNER_JOBS`)
     - the build with no simulator makes arm64 only (`ARCHS=arm64`)
     - the run's deadline (`RUN_TIMEOUT`) counts from the script's own start when there is no build queue, so the setup before xcodebuild counts too; a kill for it names the phase it stopped in, and the heartbeat names the current phase

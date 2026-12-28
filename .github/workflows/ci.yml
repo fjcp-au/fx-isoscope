@@ -80,6 +80,23 @@ jobs:
         timeout-minutes: 2
         run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step machine
 
+      # 011909: a cache of the simulators' device set after a first start, so a later run skips that start's set-up;
+      # restored before any simctl call, since the first call starts CoreSimulator. Saved when the job ends well
+      - name: Key for the simulator cache
+        id: simkey
+        timeout-minutes: 1
+        run: echo "key=simulators-$(xcodebuild -version | shasum | cut -c1-12)-${ImageVersion:-none}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Developer/CoreSimulator/Devices
+          key: ${{ steps.simkey.outputs.key }}
+
+      # on macos-26 the first simctl call alone can take minutes while the runtimes mount (runner-images #15247)
+      - name: First simulator call
+        timeout-minutes: 5
+        run: time xcrun simctl list -j devices > /dev/null
+
       - name: Show the runner's setup
         timeout-minutes: 2
         run: |
@@ -92,6 +109,20 @@ jobs:
       - name: Generate the project
         timeout-minutes: 5
         run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step project
+
+      # 011909: the boot is asked for here and goes on in CoreSimulator's own service while the build below runs;
+      # the step after it waits for it, on the same UDID
+      - name: Start the simulator
+        timeout-minutes: 3
+        env:
+          SUITE: ${{ inputs.suite }}
+          FILTER: ${{ inputs.filter }}
+        run: |
+          if [ -n "$FILTER" ]; then
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step boot --only "$FILTER"
+          else
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step boot --suite "$SUITE"
+          fi
 
       # 011909: a build with no simulator booted, to tell a boot's contention from a build that stalls alone;
       # dropped once the cause is known. The script's limit is 10 min, this step's 11
@@ -106,7 +137,7 @@ jobs:
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 10 --step generic-build --action build-for-testing
           fi
 
-      - name: Boot the simulator
+      - name: Wait for the simulator
         timeout-minutes: 10
         env:
           SUITE: ${{ inputs.suite }}

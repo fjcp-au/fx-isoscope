@@ -96,6 +96,7 @@ PREVIEW_TYPE:    str                 = "iPhone 18 Pro"
 TEST_DEVICE:     str                 = "FX Test "
 TEST_TYPE:       str                 = "iPhone 18 Pro"
 TEST_DEVICE_FAILED: int              = 6
+SIMULATOR_MISSING_CODE: int          = 7
 BUNDLE_ID:       str                 = "au.fjcp.fx-isoscope"
 APP_GLOB:        str                 = "Build/Products/*-iphonesimulator/FXIsoscope.app"
 SCREEN_NAME:     re.Pattern[str]     = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
@@ -111,6 +112,8 @@ SCRIPT_STARTED:  float               = time.time()
 # a UI half that takes longer has grown past a fair share of RUN_TIMEOUT: its report says to move a class
 REBALANCE_AFTER: int                 = 1200
 SIMCTL_TIMEOUT:  int                 = 120
+# waiting for a boot to finish: under the workflow step's 10 min, so the script's own message comes first
+BOOT_WAIT:       int                 = 540
 SLOW_SIMCTL:     Seconds             = 10.0
 # with the simulator's shared library cache gone, SpringBoard crash-loops, each crash a dialog on the user's screen (5 Dec)
 DYLD_CACHE:      Path                = Path("/Library/Developer/CoreSimulator/Caches/dyld")
@@ -156,7 +159,7 @@ IPAD_RUNNER_DEVICE: str              = "iPad Air 11-inch (M4)"
 # a GitHub Actions run: the runner is the only build tool, so it skips the build queue; the runs are unsigned
 RUNNER_ENV:      str                 = "GITHUB_ACTIONS"
 # the steps a GitHub run's own workflow steps do one by one (--step), so each shows its own time and output
-RUNNER_STEPS:    tuple[str, ...]     = ("project", "simulator", "machine", "generic-build")
+RUNNER_STEPS:    tuple[str, ...]     = ("project", "boot", "simulator", "machine", "generic-build")
 # the runner's hang hunt (011909): a sample of the machine's load every SAMPLE_EVERY, and after SILENCE_SAMPLE_AFTER of no
 # xcodebuild output one `sample` of its stack for SAMPLE_SECONDS; the generic build has no simulator to boot
 SAMPLE_EVERY:        Seconds         = 30.0
@@ -172,7 +175,6 @@ MACHINE_COMMANDS: tuple[tuple[str, ...], ...] = (
     ("sysctl", "hw.ncpu", "hw.memsize"),
     ("vm_stat",),
     ("df", "-h"),
-    ("xcrun", "simctl", "list", "devices", "available"),
 )
 LOAD_COMMANDS:   tuple[tuple[str, ...], ...] = (
     ("top", "-l", "1", "-n", "10", "-o", "mem"),
@@ -531,7 +533,10 @@ class XcodeRun:
         if self.step == "generic-build":
             print("phase: building with no simulator", flush=True)
             return self.run_xcodebuild()
-        print(f"phase: booting the simulator {self.device}", flush=True)
+        if self.step == "boot":
+            print(f"phase: starting the simulator {self.device}, to finish booting while the next step builds", flush=True)
+            return start_boot(self.device)
+        print(f"phase: waiting for the simulator {self.device} to finish booting", flush=True)
         silence_posterboard(self.device)
         print(f"phase: simulator ready ({self.device})", flush=True)
         return 0
@@ -960,17 +965,41 @@ def silence_posterboard(destination: str) -> None:
     destination persists across boots. The destination is booted (and left booted for xcodebuild) so the check works;
     the run's `finally` shuts it down.
     """
-    for udid, name in all_devices().items():
-        if name != destination:
-            continue
-        if udid not in booted():
-            simctl("boot", udid)
-            simctl("bootstatus", udid)
-        if 'com.apple.PosterBoard" => disabled' in simctl("spawn", udid, "launchctl", "print-disabled", "system"):
-            continue
-        simctl("spawn", udid, "launchctl", "disable", "system/com.apple.PosterBoard")
-        simctl("spawn", udid, "launchctl", "bootout", "system/com.apple.PosterBoard")
-        print(f"PosterBoard disabled in {destination}")
+    if (udid := first_device(destination)) is None:
+        return
+    if udid not in booted():
+        simctl("boot", udid)
+    # on the one UDID, never the name, and until the boot has finished (-b), not until the call returns
+    code, out = simctl_checked("bootstatus", udid, "-b", timeout=BOOT_WAIT)
+    if code == TIMED_OUT_CODE:
+        print(f"error: {destination} ({udid}) had not finished booting after {BOOT_WAIT} s")
+    if 'com.apple.PosterBoard" => disabled' in simctl("spawn", udid, "launchctl", "print-disabled", "system"):
+        return
+    simctl("spawn", udid, "launchctl", "disable", "system/com.apple.PosterBoard")
+    simctl("spawn", udid, "launchctl", "bootout", "system/com.apple.PosterBoard")
+    print(f"PosterBoard disabled in {destination}")
+
+
+def start_boot(destination: str) -> int:
+    """
+    Ask for the destination's boot and return at once: the boot goes on in CoreSimulator's own service while the
+    build with no simulator runs, and silence_posterboard waits for it later (011909).
+    """
+    if (udid := first_device(destination)) is None:
+        print(f"error: no simulator named {destination} is available")
+        return SIMULATOR_MISSING_CODE
+    if udid not in booted():
+        simctl("boot", udid)
+    print(f"simulator {destination} ({udid}) is starting", flush=True)
+    return 0
+
+
+def first_device(name: str) -> UDID | None:
+    """
+    The UDID of the first available simulator of that name: one device for every call, even if the name is twice in
+    the list.
+    """
+    return next((udid for udid, found in all_devices().items() if found == name), None)
 
 
 def all_devices() -> dict[UDID, str]:
@@ -1011,13 +1040,13 @@ def delete_test_device(destination: str) -> None:
               else f"simulator not deleted: {destination}: {' '.join(out.split())}")
 
 
-def simctl_checked(*args: str, env: dict[str, str] | None = None) -> tuple[int, str]:
+def simctl_checked(*args: str, env: dict[str, str] | None = None, timeout: int = SIMCTL_TIMEOUT) -> tuple[int, str]:
     """
     simctl's exit code and output, for the steps whose failure must be said.
     """
-    proc = run_simctl(args, env)
+    proc = run_simctl(args, env, timeout)
     if proc is None:
-        return TIMED_OUT_CODE, f"no answer within {SIMCTL_TIMEOUT} s"
+        return TIMED_OUT_CODE, f"no answer within {timeout} s"
     return proc.returncode, proc.stdout + proc.stderr
 
 
@@ -1025,11 +1054,12 @@ def simctl(*args: str) -> str:
     """
     simctl's output when it succeeds.
     """
-    proc = run_simctl(args, None)
+    proc = run_simctl(args, None, SIMCTL_TIMEOUT)
     return proc.stdout if proc is not None and proc.returncode == 0 else ""
 
 
-def run_simctl(args: tuple[str, ...], env: dict[str, str] | None) -> subprocess.CompletedProcess[str] | None:
+def run_simctl(args: tuple[str, ...], env: dict[str, str] | None,
+               timeout: int) -> subprocess.CompletedProcess[str] | None:
     """
     One simctl call, or None when it gets no answer. A call that takes SLOW_SIMCTL or more, or gets no answer, says so,
     with the machine's load after a silent one: on a starved runner each call can stall for its whole limit (011909).
@@ -1037,9 +1067,9 @@ def run_simctl(args: tuple[str, ...], env: dict[str, str] | None) -> subprocess.
     started = time.monotonic()
     try:
         proc = subprocess.run(["xcrun", "simctl", *args], capture_output=True, text=True, errors="replace",
-                              timeout=SIMCTL_TIMEOUT, env=env)
+                              timeout=timeout, env=env)
     except subprocess.TimeoutExpired:
-        print(f"simctl {' '.join(args[:2])}: no answer within {SIMCTL_TIMEOUT} s\n{load_sample()}", flush=True)
+        print(f"simctl {' '.join(args[:2])}: no answer within {timeout} s\n{load_sample()}", flush=True)
         return None
     took = time.monotonic() - started
     if took >= SLOW_SIMCTL:

@@ -1220,12 +1220,79 @@ class TestPosterBoard:
                     return disabled
             return ""
 
+        def checked(*args: str, **kwargs: Any) -> tuple[int, str]:
+            calls.append(args)
+            assert kwargs == {"timeout": script.BOOT_WAIT}
+            return 0, ""
+
         monkeypatch.setattr(script, "simctl", simctl)
+        monkeypatch.setattr(script, "simctl_checked", checked)
         script.silence_posterboard("iPhone 18 Pro")
-        assert ("boot", "U1") in calls and ("bootstatus", "U1") in calls
+        assert ("boot", "U1") in calls and ("bootstatus", "U1", "-b") in calls
         assert all("U2" not in call for call in calls)
         assert (("spawn", "U1", "launchctl", "disable", "system/com.apple.PosterBoard") in calls) == said
         assert ("PosterBoard disabled in iPhone 18 Pro" in capsys.readouterr().out) == said
+
+    def test_a_name_in_the_list_twice_boots_the_first_device_only(self, script: ModuleType,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[tuple[str, ...]] = []
+
+        def simctl(*args: str) -> str:
+            calls.append(args)
+            if args[:3] == ("list", "devices", "available"):
+                return json.dumps({"devices": {"iOS-26": [{"udid": "U1", "name": "iPhone 18 Pro"}],
+                                               "iOS-27": [{"udid": "U2", "name": "iPhone 18 Pro"}]}})
+            return ""
+
+        monkeypatch.setattr(script, "simctl", simctl)
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, **kwargs: (calls.append(args), (0, ""))[1])
+        script.silence_posterboard("iPhone 18 Pro")
+        assert all("U2" not in call for call in calls)
+
+    def test_a_boot_that_does_not_finish_is_said(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                 capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setattr(script, "simctl", lambda *args: json.dumps({"devices": {"iOS": [
+            {"udid": "U1", "name": "iPhone 18 Pro"}]}}) if args[:3] == ("list", "devices", "available") else "")
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, **kwargs: (script.TIMED_OUT_CODE, "no answer"))
+        script.silence_posterboard("iPhone 18 Pro")
+        assert f"error: iPhone 18 Pro (U1) had not finished booting after {script.BOOT_WAIT} s" in capsys.readouterr().out
+
+    def test_the_boot_step_asks_for_the_boot_and_returns(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                         capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        calls: list[tuple[str, ...]] = []
+
+        def simctl(*args: str) -> str:
+            calls.append(args)
+            if args[:3] == ("list", "devices", "available"):
+                return json.dumps({"devices": {"iOS": [{"udid": "U1", "name": "iPhone 18 Pro"}]}})
+            return json.dumps({"devices": {}}) if args[:3] == ("list", "devices", "booted") else ""
+
+        monkeypatch.setattr(script, "simctl", simctl)
+        monkeypatch.setattr(script, "silence_posterboard", lambda destination: pytest.fail("the boot step must not wait"))
+        run = script.XcodeRun.from_argv(["--runner", "--step", "boot", "--suite", "unit"])
+        assert run.setup_step() == 0
+        assert ("boot", "U1") in calls and not any("bootstatus" in call for call in calls)
+        assert "simulator iPhone 18 Pro (U1) is starting" in capsys.readouterr().out
+
+    def test_the_boot_step_leaves_a_booted_simulator_alone(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        calls: list[tuple[str, ...]] = []
+
+        def simctl(*args: str) -> str:
+            calls.append(args)
+            if args[:3] == ("list", "devices", "available"):
+                return json.dumps({"devices": {"iOS": [{"udid": "U1", "name": "iPhone 18 Pro"}]}})
+            return json.dumps({"devices": {"iOS": [{"udid": "U1", "name": "iPhone 18 Pro"}]}})
+
+        monkeypatch.setattr(script, "simctl", simctl)
+        assert script.start_boot("iPhone 18 Pro") == 0
+        assert ("boot", "U1") not in calls
+
+    def test_a_missing_simulator_fails_the_boot_step(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                     capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setattr(script, "simctl", lambda *args: "")
+        assert script.start_boot("iPhone 18 Pro") == script.SIMULATOR_MISSING_CODE
+        assert "error: no simulator named iPhone 18 Pro is available" in capsys.readouterr().out
 
     def test_an_unreadable_device_list_is_no_devices(self, script: ModuleType,
                                                      monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1671,9 +1738,15 @@ class TestPreview:
             self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, simctl: FakeSimctl,
             xcodebuild: FakeXcodebuild) -> None:
         deleted: list[tuple[str, ...]] = []
+
+        def checked(*args: str, env: Any = None, timeout: int = 0) -> tuple[int, str]:
+            if args[0] == "delete":
+                deleted.append(args)
+            return 0, ""
+
         monkeypatch.setattr(script, "WORKSPACE_ROOT", tmp_path)
         monkeypatch.setattr(script, "all_devices", lambda: {"FXT": "FX Test engineer-2"})
-        monkeypatch.setattr(script, "simctl_checked", lambda *args, env=None: (deleted.append(args), (0, ""))[1])
+        monkeypatch.setattr(script, "simctl_checked", checked)
         xcodebuild.output = "** TEST EXECUTE SUCCEEDED **"
         assert script.XcodeRun.from_argv(["--device", "FX Test engineer-2"]).execute() == 0
         assert deleted == [("delete", "FXT")], "deleted after a normal end"
@@ -1834,6 +1907,23 @@ class TestWorkflowLimits:
         text = self.WORKFLOW.read_text(encoding="utf-8")
         assert f"--runner --limit {limit} --action" in text
         assert self.limits(step)[0] == limit + 1
+
+    def test_the_simulator_starts_before_the_build_and_is_waited_for_after_it(self) -> None:
+        text  = self.WORKFLOW.read_text(encoding="utf-8")
+        order = [text.index(name) for name in ("- name: Start the simulator", "- name: Build with no simulator",
+                                               "- name: Wait for the simulator", "- name: Build for testing")]
+        assert order == sorted(order)
+        assert "--step boot" in text and "--step simulator" in text
+        assert self.limits("Start the simulator") == (3, 3)
+        assert self.limits("Wait for the simulator") == (10, 10)
+
+    def test_the_cache_is_restored_before_the_first_simulator_call_which_is_timed_alone(self) -> None:
+        text  = self.WORKFLOW.read_text(encoding="utf-8")
+        order = [text.index(part) for part in ("path: ~/Library/Developer/CoreSimulator/Devices",
+                                               "- name: First simulator call", "- name: Show the runner's setup")]
+        assert order == sorted(order)
+        assert "time xcrun simctl list -j devices > /dev/null" in text
+        assert self.limits("First simulator call") == (5, 5)
 
     def test_the_job_outlasts_its_steps(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")

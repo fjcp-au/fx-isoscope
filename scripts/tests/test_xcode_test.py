@@ -2224,24 +2224,26 @@ class TestWorkflowLimits:
         return numbers[0], numbers[-1]
 
     def test_a_suite_step_outlasts_the_scripts_own_limit(self, script: ModuleType) -> None:
-        for step in ("Build for testing", "Run the tests"):
+        for step in ("Build the app and the tests", "Run the tests"):
             assert self.limits(step)[1] > script.RUN_TIMEOUT // 60
 
-    def test_the_build_with_no_simulator_has_a_short_limit_its_step_outlasts(self) -> None:
+    def test_there_is_one_build_and_the_tests_run_from_it(self) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")
-        assert "--limit 10 --step generic-build" in text
-        assert self.limits("Build with no simulator") == (11, 11)
+        assert "- name: Build for testing" not in text and "- name: Build with no simulator" not in text
+        assert text.count("--action build-for-testing") == 2, "one build, with and without a filter"
+        assert "--limit 15 --step generic-build --action build-for-testing --only" in text
+        assert "--action test-without-building" in text
 
-    @pytest.mark.parametrize(("step", "limit"), [("Build for testing", 15), ("Run the tests", 5)])
+    @pytest.mark.parametrize(("step", "limit"), [("Build the app and the tests", 15), ("Run the tests", 5)])
     def test_a_single_test_has_a_short_limit_and_its_step_outlasts_it(self, step: str, limit: int) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")
-        assert f"--runner --limit {limit} --action" in text
+        assert f"--runner --limit {limit} --" in text
         assert self.limits(step)[0] == limit + 1
 
-    def test_the_simulator_starts_after_the_build_with_none_never_during_it(self) -> None:
+    def test_the_simulator_starts_after_the_build_never_during_it(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")
-        order = [text.index(name) for name in ("- name: Build with no simulator", "- name: Start the simulator",
-                                               "- name: Wait for the simulator", "- name: Build for testing")]
+        order = [text.index(name) for name in ("- name: Build the app and the tests", "- name: Start the simulator",
+                                               "- name: Wait for the simulator", "- name: Run the tests")]
         assert order == sorted(order)
         assert "--step boot" in text and "--step simulator" in text
         assert self.limits("Start the simulator") == (3, 3)
@@ -2255,11 +2257,12 @@ class TestWorkflowLimits:
         assert "time xcrun simctl list -j devices > /dev/null" in text
         assert self.limits("First simulator call") == (5, 5)
 
-    def test_unused_simulators_and_runtimes_go_before_the_build_each_in_its_own_timed_step(self) -> None:
+    def test_unused_simulators_and_runtimes_go_after_the_build_each_in_its_own_timed_step(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")
-        names = ("- name: First simulator call", "- name: Delete the simulators the tests do not use",
+        names = ("- name: First simulator call", "- name: Build the app and the tests",
+                 "- name: Delete the simulators the tests do not use",
                  "- name: Delete the simulator runtimes the tests do not use", "- name: Show the runner's setup",
-                 "- name: Build with no simulator")
+                 "- name: Start the simulator")
         order = [text.index(name) for name in names]
         assert order == sorted(order)
         for name, step in ("Delete the simulators the tests do not use", "trim-devices"), \
@@ -2295,7 +2298,7 @@ class TestWorkflowLimits:
         text = self.WORKFLOW.read_text(encoding="utf-8")
         step = text[text.index("- name: Stop Spotlight indexing"):].split("\n\n")[0]
         assert "continue-on-error: true" in step and "mdutil -a -i off" in step
-        assert text.index("Stop Spotlight indexing") < text.index("- name: Build with no simulator")
+        assert text.index("Stop Spotlight indexing") < text.index("- name: Build the app and the tests")
 
     def test_background_services_go_off_in_their_own_timed_step_that_may_fail(self) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")
@@ -2305,7 +2308,13 @@ class TestWorkflowLimits:
         assert all(line.endswith("|| true") for line in step.splitlines() if "sudo -n" in line and "do" not in line.split())
         assert "ReportCrash" not in step and "CrashReporter" not in step, "the SpringBoard crash watch reads its reports"
         assert self.limits("Switch off the runner's background services") == (1, 1)
-        assert text.index("Switch off the runner's") < text.index("- name: Build with no simulator")
+        assert text.index("Switch off the runner's") < text.index("- name: Build the app and the tests")
+
+    def test_the_heartbeat_carries_free_memory_the_compressor_and_swap(self) -> None:
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        step = text[text.index("- name: Run the tests"):].split("\n\n")[0]
+        assert "occupied by compressor" in step and "vm.swapusage" in step
+        assert "free ${free}MB comp ${comp}MB swap $swap" in step
 
     def test_the_job_outlasts_its_steps(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")

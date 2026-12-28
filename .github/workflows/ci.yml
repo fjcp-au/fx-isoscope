@@ -131,9 +131,30 @@ jobs:
         timeout-minutes: 5
         run: time xcrun simctl list -j devices > /dev/null
 
+      # each part below is its own step with its own limit, so a hang shows where it is;
+      # all of them run xcode-test.py, which holds the only test path
+      - name: Generate the project
+        timeout-minutes: 5
+        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step project
+
+      # 011909: the one real build, before any simulator device or runtime is deleted and before the boot:
+      # the asset catalog compiler (actool) needs CoreSimulator and an iOS runtime, and a boot's processes starved
+      # the 3-CPU runner (load 485, run 52228685203). It builds for the generic simulator destination, so the tests
+      # below run from its build with `test-without-building`
+      - name: Build the app and the tests
+        timeout-minutes: ${{ inputs.filter != '' && 16 || 30 }}
+        env:
+          FILTER: ${{ inputs.filter }}
+        run: |
+          if [ -n "$FILTER" ]; then
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 15 --step generic-build --action build-for-testing --only "$FILTER"
+          else
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step generic-build --action build-for-testing
+          fi
+
       # 011909: run 52258386690 starved before its first test (load 276 to 441, 65 MB free, the CoreSimulator volume
       # process on top): CoreSimulator walks every runtime's tree (runner-images #15247). So drop the devices and
-      # runtimes the suites never use, here, before the build; each in its own timed step, a failure changes nothing
+      # runtimes the suites never use, here, after the build (its actool needs the runtimes); each in its own timed step, a failure changes nothing
       - name: Delete the simulators the tests do not use
         timeout-minutes: 2
         continue-on-error: true
@@ -151,25 +172,6 @@ jobs:
           xcodebuild -version
           xcrun simctl list runtimes
           xcrun simctl list devices available
-
-      # each part below is its own step with its own limit, so a hang shows where it is;
-      # all of them run xcode-test.py, which holds the only test path
-      - name: Generate the project
-        timeout-minutes: 5
-        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step project
-
-      # 011909: a build with no simulator booted, to tell a boot's contention from a build that stalls alone;
-      # dropped once the cause is known. The script's limit is 10 min, this step's 11
-      - name: Build with no simulator
-        timeout-minutes: 11
-        env:
-          FILTER: ${{ inputs.filter }}
-        run: |
-          if [ -n "$FILTER" ]; then
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 10 --step generic-build --action build-for-testing --only "$FILTER"
-          else
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 10 --step generic-build --action build-for-testing
-          fi
 
       # 011909: the boot is asked for here, after the build: started during it, the boot's processes starved the
       # 3-CPU runner (load 485, run 52228685203) and the build hit its limit. The step after this one waits for it
@@ -198,19 +200,6 @@ jobs:
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step simulator --suite "$SUITE"
           fi
 
-      - name: Build for testing
-        # one test gets a short limit (the script's own, 15 min, then this one); the suites keep 30
-        timeout-minutes: ${{ inputs.filter != '' && 16 || 30 }}
-        env:
-          SUITE: ${{ inputs.suite }}
-          FILTER: ${{ inputs.filter }}
-        run: |
-          if [ -n "$FILTER" ]; then
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 15 --action build-for-testing --only "$FILTER"
-          else
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action build-for-testing --suite "$SUITE"
-          fi
-
       - name: Run the tests
         timeout-minutes: ${{ inputs.filter != '' && 6 || 30 }}
         env:
@@ -219,12 +208,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           post() {
-            last=$(tail -n 1 build/xcode-test.log 2>/dev/null | tr -cd '[:print:]' | tr -d '"\\' | cut -c1-70)
+            last=$(tail -n 1 build/xcode-test.log 2>/dev/null | tr -cd '[:print:]' | tr -d '"\\' | cut -c1-50)
             load=$(sysctl -n vm.loadavg | awk '{print $2}')
             free=$(vm_stat | awk '/Pages free/ {printf "%d", $3 * 16384 / 1048576}')
+            comp=$(vm_stat | awk '/occupied by compressor/ {printf "%d", $5 * 16384 / 1048576}')
+            swap=$(sysctl -n vm.swapusage | awk '{print $6}')
             curl -s --max-time 10 -X POST -H "Authorization: Bearer $GH_TOKEN" \
               "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
-              -d "{\"state\":\"$1\",\"context\":\"heartbeat\",\"description\":\"load $load free ${free}MB: $last\"}" > /dev/null || true
+              -d "{\"state\":\"$1\",\"context\":\"heartbeat\",\"description\":\"load $load free ${free}MB comp ${comp}MB swap $swap: $last\"}" > /dev/null || true
           }
           heartbeat() {
             while sleep 30; do post pending; done

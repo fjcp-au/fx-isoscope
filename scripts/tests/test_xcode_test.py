@@ -2431,6 +2431,13 @@ class TestWorkflowLimits:
             total += int(job.group(1))
         assert total <= 120
 
+    def test_the_audit_fixture_goes_to_the_tests_in_the_build_tar(self) -> None:
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        assert "Fixtures/audit-session.jsonl build/Fixtures/" in text
+        assert "build/DerivedData/Build/Products build/Fixtures" in text
+        swift = SCRIPT.parents[2] / "FXIsoscopeTests" / "AuditTests.swift"
+        assert "build/Fixtures/audit-session.jsonl" in swift.read_text(encoding="utf-8")
+
     def test_the_tests_run_in_a_second_job_from_the_build_that_job_hands_over(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")
         build = text[text.index("\n  build:\n"):text.index("\n  test:\n")]

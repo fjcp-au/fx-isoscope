@@ -348,7 +348,9 @@ struct AuditTests {
     let tree = root.appendingPathComponent(
       "../../_common/fx-microprotocol/docs/fixtures/audit-session.jsonl"
     ).standardizedFileURL
-    let url = FileManager.default.fileExists(atPath: pinned.path) ? pinned : tree
+    // GitHub's test job has neither: the build job stages the fixture beside the build's products (125700)
+    let staged = root.appendingPathComponent("build/Fixtures/audit-session.jsonl")
+    let url = [pinned, staged, tree].first { FileManager.default.fileExists(atPath: $0.path) } ?? tree
     let text = try String(contentsOf: url, encoding: .utf8)
     return try text.split(separator: "\n").map { line in
       let object = try #require(

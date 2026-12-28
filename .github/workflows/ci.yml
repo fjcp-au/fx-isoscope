@@ -171,7 +171,10 @@ jobs:
       - name: Pack the build for the tests
         timeout-minutes: 2
         run: |
-          tar -czf build/build.tar.gz build/DerivedData/Build/Products
+          # AuditTests read this fixture, which only the build job's fx-scopekit checkout holds
+          mkdir -p build/Fixtures
+          cp ../fx-scopekit/Tests/MacroHarnessTests/Fixtures/audit-session.jsonl build/Fixtures/
+          tar -czf build/build.tar.gz build/DerivedData/Build/Products build/Fixtures
           ls -l build/build.tar.gz build/DerivedData/Build/Products/*.xctestrun
 
       - name: Hand the build to the tests

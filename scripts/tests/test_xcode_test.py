@@ -1895,6 +1895,7 @@ class TestDiagnostics:
         assert run.setup_step() == 0
         assert "$ sysctl hw.ncpu hw.memsize" in capsys.readouterr().out
         assert "$ df -h" in (tmp_path / script.LOG_FILE).read_text(encoding="utf-8")
+        assert ("top", "-l", "1", "-n", "15", "-o", "mem") in script.MACHINE_COMMANDS
 
     def test_the_generic_build_has_no_simulator_to_name(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(script.RUNNER_ENV, "true")
@@ -2315,6 +2316,14 @@ class TestWorkflowLimits:
         step = text[text.index("- name: Run the tests"):].split("\n\n")[0]
         assert "occupied by compressor" in step and "vm.swapusage" in step
         assert "free ${free}MB comp ${comp}MB swap $swap" in step
+
+    def test_the_memory_is_shown_before_and_after_the_services_go_off(self) -> None:
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        step = text[text.index("- name: Show what holds the memory"):].split("\n\n")[0]
+        assert "continue-on-error: true" in step and "--step machine" in step
+        assert text.index("- name: Show the machine's size") < text.index("- name: Switch off the runner's")
+        assert text.index("- name: Switch off the runner's") < text.index("- name: Show what holds the memory")
+        assert self.limits("Show what holds the memory") == (1, 1)
 
     def test_the_job_outlasts_its_steps(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")

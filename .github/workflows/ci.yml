@@ -113,6 +113,13 @@ jobs:
           sudo -n pkill -SIGKILL ecosystemd || true
           defaults write com.apple.dt.XCBuild IgnoreFileSystemDeviceInodeChanges -bool YES || true
 
+      # 011909: run 52264442493 had 70 to 100 MB free before any simulator: what holds the memory, after the services
+      # above are off (the first look, at the machine's size, is before them)
+      - name: Show what holds the memory
+        timeout-minutes: 1
+        continue-on-error: true
+        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step machine
+
       # 011909: a cache of the simulators' device set after a first start, so a later run skips that start's set-up;
       # restored before any simctl call, since the first call starts CoreSimulator. Saved at the job's end, pass or fail
       - name: Key for the simulator cache

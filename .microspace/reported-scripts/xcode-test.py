@@ -183,6 +183,8 @@ GENERIC_DESTINATION: str             = "generic/platform=iOS Simulator"
 MACHINE_COMMANDS: tuple[tuple[str, ...], ...] = (
     ("sysctl", "hw.ncpu", "hw.memsize"),
     ("vm_stat",),
+    ("sysctl", "vm.swapusage"),
+    ("top", "-l", "1", "-n", "15", "-o", "mem"),
     ("df", "-h"),
 )
 LOAD_COMMANDS:   tuple[tuple[str, ...], ...] = (

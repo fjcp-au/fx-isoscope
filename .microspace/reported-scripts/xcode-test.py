@@ -199,12 +199,14 @@ QUIET_SERVICES:  tuple[str, ...]     = ("com.apple.amsengagementd", "com.apple.p
 QUIET_TIMEOUT:   int                 = 20
 # the runner's kept log of run 52258386690 (011909) shows about 100 iOS simulator processes of 100 to 380 MB each: the
 # calendar, health, fitness, mail, widget, Siri, Screen Time, maps and location services, and the simulator's Spotlight.
-# The unit tests host the app alone, so every launchd job of the simulator whose label holds one of these is removed
-QUIET_PATTERNS:  tuple[str, ...]     = ("maild", "icloudmail", "chronod", "widget", "health", "fitness", "sleep",
-                                        "siriactionsd", "assistantd", "siriinference", "screentime", "routined",
+# The unit tests host the app alone, so for the unit suite every launchd job of the simulator whose label holds one of
+# these is removed. Not chronod, widget, maps or routined: the app has Live Activities, a widget extension, location and
+# geocoding, which those serve (the UI and iPad suites use all of it, so they get none of this removal)
+QUIET_PATTERNS:  tuple[str, ...]     = ("maild", "icloudmail", "health", "fitness", "sleep",
+                                        "siriactionsd", "assistantd", "siriinference", "screentime",
                                         "calaccessd", "mobilecal", "parsecd", "spotlight", "passbook", "familycircle",
                                         "backgroundshortcutrunner", "mediaanalysisd", "photoanalysisd", "amsengagementd",
-                                        "promotedcontentd", "amsondevicestoraged", "maps", "reminders", "mirrored")
+                                        "promotedcontentd", "amsondevicestoraged", "reminders", "mirrored")
 # a label with one of these is never removed: the springboard and the test host need them
 QUIET_KEEP:      tuple[str, ...]     = ("springboard", "backboard", "testmanager", "xctest", "au.fjcp", "runningboard")
 LOAD_LINES:      int                 = 25
@@ -583,9 +585,17 @@ class XcodeRun:
         print(f"phase: waiting for the simulator {self.device} to finish booting", flush=True)
         if silence_posterboard(self.device) is False:
             return SIMULATOR_NOT_READY_CODE
-        quiet_services(self.device, started + BOOT_WAIT)
+        quiet_services(self.device, started + BOOT_WAIT, patterns=self.unit_only)
         print(f"phase: simulator ready ({self.device})", flush=True)
         return 0
+
+    @property
+    def unit_only(self) -> bool:
+        """
+        Whether the run is unit tests alone: the unit suite, or `only` classes of the unit target. The UI and iPad suites use
+        what QUIET_PATTERNS leaves for the unit tests.
+        """
+        return self.suite == "unit" or (bool(self.targets) and all(target.startswith("FXIsoscopeTests") for target in self.targets))
 
     def machine_size(self) -> int:
         """
@@ -1066,9 +1076,10 @@ def silence_posterboard(destination: str) -> bool:
     return True
 
 
-def quiet_services(destination: str, deadline: float) -> None:
+def quiet_services(destination: str, deadline: float, patterns: bool = False) -> None:
     """
-    Switch off the services in QUIET_SERVICES in the booted destination, none able to fail the run: a service that is
+    Switch off the services in QUIET_SERVICES in the booted destination (and with `patterns`, the unit suite's, every job
+    QUIET_PATTERNS match), none able to fail the run: a service that is
     not there answers with an error, which is no matter. Each call has its own short limit and none outlasts the
     deadline (a perf_counter time, the wait's end), so the step's own limit still comes after it.
     """
@@ -1077,9 +1088,11 @@ def quiet_services(destination: str, deadline: float) -> None:
     if (left := int(deadline - time.perf_counter())) < 1:
         print("phase: no time left, the service calls skipped", flush=True)
         return
-    code, listing = simctl_checked("spawn", udid, "launchctl", "list", timeout=min(QUIET_TIMEOUT, left))
-    found = quiet_labels(listing) if code == 0 else []
-    print(f"phase: {len(found)} of the simulator's services match; listing: {'ok' if code == 0 else 'failed'}", flush=True)
+    found: list[str] = []
+    if patterns:
+        code, listing = simctl_checked("spawn", udid, "launchctl", "list", timeout=min(QUIET_TIMEOUT, left))
+        found = quiet_labels(listing) if code == 0 else []
+        print(f"phase: {len(found)} of the simulator's services match; listing: {'ok' if code == 0 else 'failed'}", flush=True)
     calls = [("remove", label) for label in found] + \
             [(verb, f"system/{label}") for label in QUIET_SERVICES for verb in ("disable", "bootout")]
     for done, (verb, label) in enumerate(calls):
@@ -1088,7 +1101,7 @@ def quiet_services(destination: str, deadline: float) -> None:
             print(f"phase: no time left, {len(calls) - done} of {len(calls)} service calls skipped", flush=True)
             return
         simctl_checked("spawn", udid, "launchctl", verb, label, timeout=min(QUIET_TIMEOUT, left))
-    print(f"phase: switched off {len(found) + len(QUIET_SERVICES)} simulator services the tests do not use: "
+    print(f"phase: tried to switch off {len(found) + len(QUIET_SERVICES)} simulator services the tests do not use: "
           f"{' '.join(found)}", flush=True)
 
 
@@ -1124,14 +1137,19 @@ def ios_version(runtime: str) -> tuple[int, ...] | None:
     return tuple(int(part) for part in found.group(1).split("-")) if found else None
 
 
-def kept_runtime(devices: dict[str, list[dict[str, str]]]) -> str | None:
+def kept_runtimes(devices: dict[str, list[dict[str, str]]]) -> dict[str, str]:
     """
-    The runtime both trim steps keep: the latest iOS one that holds one of TRIM_KEEP_DEVICES, so the devices kept and the
-    runtime kept are never apart. None when no runtime holds one, and then neither step deletes anything.
+    Each of TRIM_KEEP_DEVICES with the newest iOS runtime that holds it: what both trim steps keep, so a device kept and
+    its runtime kept are never apart, even when the iPhone and the iPad are on different runtimes. A device on no runtime
+    is left out; with none found both steps delete nothing.
     """
-    versions = {runtime: version for runtime, found in devices.items() if (version := ios_version(runtime))
-                and any(device.get("name") in TRIM_KEEP_DEVICES for device in found)}
-    return max(versions, key=versions.__getitem__, default=None)
+    kept: dict[str, str] = {}
+    for name in TRIM_KEEP_DEVICES:
+        versions = {runtime: version for runtime, found in devices.items() if (version := ios_version(runtime))
+                    and any(device.get("name") == name for device in found)}
+        if versions:
+            kept[name] = max(versions, key=versions.__getitem__)
+    return kept
 
 
 def trim_listing(*args: str, started: Seconds, budget: Seconds) -> dict[str, Any] | None:
@@ -1150,20 +1168,20 @@ def trim_listing(*args: str, started: Seconds, budget: Seconds) -> dict[str, Any
 
 def trim_devices() -> int:
     """
-    Delete every simulator device but the suites' two (TRIM_KEEP_DEVICES) on the runtime kept_runtime names: on the
+    Delete every simulator device but the suites' two (TRIM_KEEP_DEVICES) on the runtime kept_runtimes names: on the
     runner image CoreSimulator walks each device's runtime tree, and the load of that walk starved the tests (011909).
     Every call is limited to what is left of the step's budget, which is under the step's own limit; a failure is said,
     never fatal.
     """
     started = time.perf_counter()
     listing = (trim_listing("list", "devices", "available", "--json", started=started, budget=TRIM_DEVICES_BUDGET) or {}).get("devices", {})
-    keep = kept_runtime(listing)
-    if keep is None:
+    keep = kept_runtimes(listing)
+    if not keep:
         print(f"phase: no runtime holds {' or '.join(TRIM_KEEP_DEVICES)}; no simulator device deleted", flush=True)
         return 0
     doomed = [(device["udid"], device["name"], runtime) for runtime, devices in listing.items() for device in devices
-              if not (runtime == keep and device["name"] in TRIM_KEEP_DEVICES)]
-    print(f"phase: {len(doomed)} simulator devices to delete; keeping {', '.join(TRIM_KEEP_DEVICES)} on {keep}", flush=True)
+              if keep.get(device["name"]) != runtime]
+    print(f"phase: {len(doomed)} simulator devices to delete; keeping {keep}", flush=True)
     deleted = 0
     for udid, name, runtime in doomed:
         left = int(TRIM_DEVICES_BUDGET - (time.perf_counter() - started))
@@ -1180,19 +1198,19 @@ def trim_devices() -> int:
 
 def trim_runtimes() -> int:
     """
-    Delete every simulator runtime but the one kept_runtime names: the tvOS, watchOS and visionOS runtimes and the other
+    Delete every simulator runtime but the ones kept_runtimes names: the tvOS, watchOS and visionOS runtimes and the other
     iOS ones are not used and add to the walk (011909). Tried plainly, then with `sudo -n`; every call is limited to what
     is left of the step's budget; a failure is said, never fatal.
     """
     started = time.perf_counter()
     devices = (trim_listing("list", "devices", "available", "--json", started=started, budget=TRIM_RUNTIMES_BUDGET) or {}).get("devices", {})
-    keep = kept_runtime(devices)
+    keep = set(kept_runtimes(devices).values())
     runtimes = trim_listing("runtime", "list", "-j", started=started, budget=TRIM_RUNTIMES_BUDGET) or {}
-    if keep is None or not any(found.get("runtimeIdentifier") == keep for found in runtimes.values()):
+    if not keep or not keep <= {found.get("runtimeIdentifier") for found in runtimes.values()}:
         print(f"phase: no installed runtime is the one holding {' or '.join(TRIM_KEEP_DEVICES)}; no simulator runtime deleted", flush=True)
         return 0
-    doomed = [(key, found.get("runtimeIdentifier", "?")) for key, found in runtimes.items() if found.get("runtimeIdentifier") != keep]
-    print(f"phase: {len(doomed)} simulator runtimes to delete; keeping {keep}", flush=True)
+    doomed = [(key, found.get("runtimeIdentifier", "?")) for key, found in runtimes.items() if found.get("runtimeIdentifier") not in keep]
+    print(f"phase: {len(doomed)} simulator runtimes to delete; keeping {', '.join(sorted(keep))}", flush=True)
     deleted = 0
     for key, name in doomed:
         left = int(TRIM_RUNTIMES_BUDGET - (time.perf_counter() - started))

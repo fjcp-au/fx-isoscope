@@ -1325,7 +1325,7 @@ class TestPosterBoard:
         for label in script.QUIET_SERVICES:
             assert (("spawn", "U1", "launchctl", "disable", f"system/{label}"), script.QUIET_TIMEOUT) in calls
             assert (("spawn", "U1", "launchctl", "bootout", f"system/{label}"), script.QUIET_TIMEOUT) in calls
-        assert "switched off" in capsys.readouterr().out
+        assert "tried to switch off" in capsys.readouterr().out
 
     def test_no_simulator_means_no_services_to_switch_off(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(script, "first_device", lambda destination: None)
@@ -1387,7 +1387,7 @@ class TestPosterBoard:
     def test_a_newer_runtime_with_none_of_our_devices_is_never_the_one_kept(self, script: ModuleType,
                                                                             monkeypatch: pytest.MonkeyPatch) -> None:
         devices = self.two_runtimes() | {f"{self.RT}iOS-28-0": [{"udid": "OTHER", "name": "iPhone 17"}]}
-        assert script.kept_runtime(devices) == f"{self.RT}iOS-27-0"
+        assert set(script.kept_runtimes(devices).values()) == {f"{self.RT}iOS-27-0"}
         runtimes = {key: {"platformIdentifier": script.IOS_PLATFORM, "runtimeIdentifier": f"{self.RT}iOS-{key}"}
                     for key in ("28-0", "27-0")}
         deleted, _ = self.trim_world(script, monkeypatch, devices, runtimes)
@@ -1461,13 +1461,44 @@ class TestPosterBoard:
                             else pytest.fail("nothing known, nothing deleted"))
         assert script.trim_devices() == 0 and script.trim_runtimes() == 0
 
+    def test_each_kept_device_stays_on_its_own_newest_runtime(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        devices = {f"{self.RT}iOS-27-0": [{"udid": "P27", "name": self.PHONE}],
+                   f"{self.RT}iOS-26-4": [{"udid": "P26", "name": self.PHONE}, {"udid": "PAD26", "name": self.PAD}]}
+        assert script.kept_runtimes(devices) == {self.PHONE: f"{self.RT}iOS-27-0", self.PAD: f"{self.RT}iOS-26-4"}
+        runtimes = {key: {"platformIdentifier": script.IOS_PLATFORM, "runtimeIdentifier": f"{self.RT}iOS-{key}"}
+                    for key in ("27-0", "26-4", "25-0")}
+        deleted, _ = self.trim_world(script, monkeypatch, devices, runtimes)
+        script.trim_runtimes()
+        assert deleted == [("runtime", "delete", "25-0")], "both runtimes kept"
+        deleted.clear()
+        script.trim_devices()
+        assert deleted == [("delete", "P26")], "the iPad stays on 26.4, the iPhone on 27.0"
+
+    def test_the_services_the_app_uses_are_never_removed(self, script: ModuleType) -> None:
+        listing = "\n".join(f"-\t0\tcom.apple.{name}" for name in ("chronod", "routined", "SafariWidgetExtension", "mapsd",
+                                                                   "GeneralMapsWidget", "maild"))
+        assert script.quiet_labels(listing) == ["com.apple.maild"]
+
+    def test_the_pattern_removal_is_for_the_unit_tests_alone(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        for args, unit in (["--suite", "unit"], True), (["--suite", "ui-1"], False), (["--suite", "ipad"], False), \
+                          (["--only", "FXIsoscopeTests/ThermalLogTests"], True), \
+                          (["--only", "FXIsoscopeUITests/StatesUITests"], False):
+            assert script.XcodeRun.from_argv(["--runner", *args]).unit_only is unit, args
+        calls: list[bool] = []
+        monkeypatch.setattr(script, "quiet_services", lambda destination, deadline, patterns: calls.append(patterns))
+        monkeypatch.setattr(script, "silence_posterboard", lambda device: True)
+        script.XcodeRun.from_argv(["--runner", "--step", "simulator", "--suite", "ui-1"]).setup_step()
+        script.XcodeRun.from_argv(["--runner", "--step", "simulator", "--suite", "unit"]).setup_step()
+        assert calls == [False, True]
+
     def test_the_simulators_labels_that_the_tests_do_not_need_are_found(self, script: ModuleType) -> None:
         listing = "\n".join(["PID\tStatus\tLabel", "-\t0\tcom.apple.maild", "412\t0\tcom.apple.chronod",
                              "-\t0\tcom.apple.SpringBoard", "-\t0\tcom.apple.HealthMentalHealthWidgetExtension",
                              "-\t0\tcom.apple.Spotlight", "-\t0\tcom.apple.backboardd", "-\t0\tcom.apple.dasd",
                              "-\t0\tUIKitApplication:com.apple.Health[1]", "-\t0\tau.fjcp.fx-isoscope.health"])
         assert script.quiet_labels(listing) == ["com.apple.HealthMentalHealthWidgetExtension", "com.apple.Spotlight",
-                                                "com.apple.chronod", "com.apple.maild"]
+                                                "com.apple.maild"]
 
     def test_the_listed_services_are_removed_with_one_call_each(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                                                 capsys: pytest.CaptureFixture[str]) -> None:
@@ -1475,13 +1506,13 @@ class TestPosterBoard:
 
         def checked(*args: str, timeout: int) -> tuple[int, str]:
             calls.append(args)
-            return (0, "-\t0\tcom.apple.maild\n-\t0\tcom.apple.chronod\n") if args[3] == "list" else (1, "no")
+            return (0, "-\t0\tcom.apple.maild\n-\t0\tcom.apple.Spotlight\n") if args[3] == "list" else (1, "no")
 
         monkeypatch.setattr(script, "first_device", lambda destination: "U1")
         monkeypatch.setattr(script, "simctl_checked", checked)
-        script.quiet_services("iPhone 18 Pro", time.perf_counter() + 1000)
+        script.quiet_services("iPhone 18 Pro", time.perf_counter() + 1000, patterns=True)
         assert ("spawn", "U1", "launchctl", "remove", "com.apple.maild") in calls
-        assert ("spawn", "U1", "launchctl", "remove", "com.apple.chronod") in calls
+        assert ("spawn", "U1", "launchctl", "remove", "com.apple.Spotlight") in calls
         assert "com.apple.maild" in capsys.readouterr().out, "the log names what was removed"
 
     def test_the_trim_steps_run_from_the_runner_flags(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:

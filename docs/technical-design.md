@@ -908,7 +908,7 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
             - changed: restore and save are separate steps, and the save runs after the tests whatever their result
         - **only a finished start is saved:** every simulator is shut down first, and the save needs the wait step and the shutdown (2 min) to have passed, because a saved cache is never replaced
         - **cache the build too:** the derived data is restored the same way and saved after the tests, never before them (a save loads the starved runner, and the tests have 5 min to start); the build stays on disk when they fail
-        - **saves never fail the job:** both have `continue-on-error`, and short limits (2 and 3 min) taken from the setup steps' slack
+        - **saves never fail the job:** both have `continue-on-error` and short limits (2 and 3 min), so the job allows 110 min (Felix, 17:11: up to 120)
         - **time the first call alone:** the step "First simulator call" runs `simctl list -j devices`, which on macos-26 can take minutes while the runtimes mount
         - **wait for the full start, on one UDID:** `simctl bootstatus <udid> -b` on `first_device`, the first simulator of the name, never the name itself
             - the wait is what is left of `BOOT_WAIT` (540 s) after the earlier calls
@@ -927,7 +927,7 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
         - each takes the same `--suite` or `--only`, which names the simulator
         - the job sets `PYTHONUNBUFFERED`
         - the build and test steps allow 30 min, just over the script's own 29 min limit, so the script's "timed out in phase" message and its log come first
-        - the job allows 100 min, which covers the steps and the setup before them
+        - the job allows 110 min, which covers the steps and the setup before them
         - with a `filter` (one test) the build step runs `--limit 15` and the test step `--limit 5`: `--limit MINUTES` (with `--runner`) sets the script's own run limit, and the step limits are 16 and 6 min, one above, so the script's message still comes first
         - the smallest pure unit test to try first is `FXIsoscopeTests/ThermalLogTests` (two tests of string formatting, no network or screen); `-only-testing` builds only the unit test target, not the UI tests
     - the `ipad` suite runs `IPadLayoutUITests` on `iPad Air 11` (`iPad Air 11-inch (M4)` on the runner image) and refuses a `device`

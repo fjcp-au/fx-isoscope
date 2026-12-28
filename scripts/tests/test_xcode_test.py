@@ -1955,7 +1955,7 @@ class TestWorkflowLimits:
                                                "- name: First simulator call", "- name: Show the runner's setup")]
         assert order == sorted(order)
         assert "time xcrun simctl list -j devices > /dev/null" in text
-        assert self.limits("First simulator call") == (3, 3)
+        assert self.limits("First simulator call") == (5, 5)
 
     def test_both_caches_are_saved_even_when_the_run_fails(self) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")

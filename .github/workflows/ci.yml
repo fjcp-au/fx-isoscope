@@ -36,7 +36,7 @@ concurrency:
 jobs:
   test:
     runs-on: xcode-27
-    timeout-minutes: 100
+    timeout-minutes: 110
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
       # so the steps' output shows as it is written, not when a buffer fills
@@ -80,7 +80,7 @@ jobs:
 
       # the machine's size first: GitHub's set-up names the image, not the hardware (011909)
       - name: Show the machine's size
-        timeout-minutes: 1
+        timeout-minutes: 2
         run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step machine
 
       # 011909: a cache of the simulators' device set after a first start, so a later run skips that start's set-up;
@@ -98,11 +98,11 @@ jobs:
 
       # on macos-26 the first simctl call alone can take minutes while the runtimes mount (runner-images #15247)
       - name: First simulator call
-        timeout-minutes: 3
+        timeout-minutes: 5
         run: time xcrun simctl list -j devices > /dev/null
 
       - name: Show the runner's setup
-        timeout-minutes: 1
+        timeout-minutes: 2
         run: |
           xcodebuild -version
           xcrun simctl list runtimes
@@ -111,7 +111,7 @@ jobs:
       # each part below is its own step with its own limit, so a hang shows where it is;
       # all of them run xcode-test.py, which holds the only test path
       - name: Generate the project
-        timeout-minutes: 2
+        timeout-minutes: 5
         run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step project
 
       # 011909: a build with no simulator booted, to tell a boot's contention from a build that stalls alone;

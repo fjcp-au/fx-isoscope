@@ -1955,7 +1955,7 @@ class TestWorkflowLimits:
                                                "- name: First simulator call", "- name: Show the runner's setup")]
         assert order == sorted(order)
         assert "time xcrun simctl list -j devices > /dev/null" in text
-        assert self.limits("First simulator call") == (5, 5)
+        assert self.limits("First simulator call") == (3, 3)
 
     def test_both_caches_are_saved_even_when_the_run_fails(self) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")
@@ -1964,7 +1964,9 @@ class TestWorkflowLimits:
         for name in ("Save the simulators", "Save the build"):
             step = text[text.index(f"- name: {name}"):].split("\n\n")[0]
             assert "if: always() && steps." in step and "cache-hit != 'true'" in step
-            assert self.limits(name) == (4, 4)
+            assert "continue-on-error: true" in step, "a failed save must not fail the job"
+        assert self.limits("Save the simulators") == (3, 3) and self.limits("Save the build") == (2, 2)
+        assert text.index("- name: Build for testing") < text.index("- name: Save the build") < text.index("- name: Run the tests")
         assert text.index("- name: Save the simulators") > text.index("- name: Run the tests")
 
     def test_only_a_simulator_that_finished_starting_is_saved_after_a_shutdown_of_all(self) -> None:

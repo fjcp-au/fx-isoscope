@@ -181,6 +181,9 @@ SAMPLE_SECONDS:  int                 = 5
 LOAD_TIMEOUT:    Seconds             = 10.0
 SAMPLE_TIMEOUT:  Seconds             = 15.0
 SAMPLE_FILE:     str                 = "build/xcodebuild.sample.txt"
+# 125700: the test host's own stack, sampled beside xcodebuild's (a blocked app also shows 0 % CPU)
+APP_SAMPLE_NAME: str                 = "FXIsoscope.sample.txt"
+APP_PGREP:       tuple[str, ...]     = ("pgrep", "-f", "FXIsoscope.app/FXIsoscope")
 GENERIC_DESTINATION: str             = "generic/platform=iOS Simulator"
 MACHINE_COMMANDS: tuple[tuple[str, ...], ...] = (
     ("sysctl", "hw.ncpu", "hw.memsize"),
@@ -898,6 +901,20 @@ def stack_sample(pid: int, sample_file: Path) -> str:
     return f"== xcodebuild silent: stack sample ==\n{said}{body}\n"
 
 
+def app_sample(sample_file: Path) -> str:
+    """
+    What the test host is doing, from `sample`, in a file beside xcodebuild's; a missing process is itself a finding.
+    """
+    found = capture(APP_PGREP).splitlines()[1:]
+    if not found or not found[0].strip().isdigit():
+        return "== test host silent: test host not running ==\n"
+    pid = found[0].strip()
+    target = sample_file.with_name(APP_SAMPLE_NAME)
+    said = capture(("sample", pid, str(SAMPLE_SECONDS), "-file", str(target)), SAMPLE_TIMEOUT)
+    body = target.read_text(encoding="utf-8", errors="replace") if target.is_file() else "(no sample file)"
+    return f"== test host (pid {pid}) silent: stack sample ==\n{said}{body}\n"
+
+
 @dataclass
 class RunLog:
     """
@@ -979,9 +996,9 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
                 reader.beat()
             if sampler and not sampler.busy():
                 if (not stack_taken and reader.silent_for() >= stack_after
-                        and deadline - time.monotonic() > SAMPLE_SECONDS + SAMPLE_TIMEOUT + LOAD_TIMEOUT):
+                        and deadline - time.monotonic() > 2 * (SAMPLE_SECONDS + SAMPLE_TIMEOUT) + 2 * LOAD_TIMEOUT):
                     stack_taken = True
-                    sampler.start(lambda: stack_sample(proc.pid, runlog.sample_file))
+                    sampler.start(lambda: stack_sample(proc.pid, runlog.sample_file) + app_sample(runlog.sample_file))
                 elif time.monotonic() >= next_sample:
                     if deadline - time.monotonic() > LOAD_TIMEOUT * (len(LOAD_COMMANDS) + MEMORY_CALLS):
                         sampler.start(load_sample)

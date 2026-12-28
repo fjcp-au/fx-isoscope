@@ -1906,6 +1906,36 @@ class TestDiagnostics:
         monkeypatch.setattr(script, "capture", lambda argv, timeout: "$ sample\n")
         assert "(no sample file)" in script.stack_sample(42, tmp_path / "gone" / "s.txt")
 
+    def test_app_sample_reads_the_file_sample_wrote_beside_xcodebuilds(self, script: ModuleType,
+                                                                       monkeypatch: pytest.MonkeyPatch,
+                                                                       tmp_path: Path) -> None:
+        calls: list[tuple[str, ...]] = []
+
+        def fake(argv: tuple[str, ...], timeout: float = 1.0) -> str:
+            calls.append(argv)
+            if argv[0] == "pgrep":
+                return "$ pgrep\n777\n"
+            (tmp_path / "build" / script.APP_SAMPLE_NAME).write_text("the app stack\n", encoding="utf-8")
+            return "$ sample\n"
+
+        (tmp_path / "build").mkdir()
+        monkeypatch.setattr(script, "capture", fake)
+        said = script.app_sample(tmp_path / "build" / "x.sample.txt")
+        assert "the app stack" in said and "pid 777" in said
+        assert calls[1][:2] == ("sample", "777")
+
+    def test_app_sample_says_when_the_test_host_is_not_running(self, script: ModuleType,
+                                                               monkeypatch: pytest.MonkeyPatch,
+                                                               tmp_path: Path) -> None:
+        monkeypatch.setattr(script, "capture", lambda argv, timeout=1.0: "$ pgrep\n")
+        assert "test host not running" in script.app_sample(tmp_path / "s.txt")
+
+    def test_app_sample_says_when_there_is_no_file(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                   tmp_path: Path) -> None:
+        monkeypatch.setattr(script, "capture",
+                            lambda argv, timeout=1.0: "$ pgrep\n5\n" if argv[0] == "pgrep" else "$ sample\n")
+        assert "(no sample file)" in script.app_sample(tmp_path / "s.txt")
+
     def test_the_machine_step_prints_and_starts_the_log(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                                        tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
         monkeypatch.setenv(script.RUNNER_ENV, "true")

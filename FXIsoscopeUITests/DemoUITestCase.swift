@@ -151,8 +151,10 @@ class DemoUITestCase: XCTestCase {
     app.descendants(matching: .any)["demo-generation-\(Self.generation ?? 0)"]
   }
 
-  /// How long a reply or a broadcast may take to show.
-  let timeout: TimeInterval = 10
+  /// How long a reply or a broadcast may take to show. A wait returns the moment its element
+  /// shows, so only a failing test pays for the length; 10 s was too short for the first list
+  /// after a launch on GitHub's 3-CPU runner (020350).
+  let timeout: TimeInterval = 25
 
   func element(_ query: XCUIElementQuery, containing text: String) -> XCUIElement {
     query.matching(NSPredicate(format: "label CONTAINS %@", text)).firstMatch

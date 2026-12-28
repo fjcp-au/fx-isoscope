@@ -2491,7 +2491,7 @@ class TestBeforeTheBoot:
     def test_a_load_sample_counts_the_simulator_processes_and_the_time_since_the_boot(self, script: ModuleType,
                                                                                     monkeypatch: pytest.MonkeyPatch,
                                                                                     tmp_path: Path) -> None:
-        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(script, "SAMPLE_ROOT", tmp_path)
         (tmp_path / "build").mkdir()
         (tmp_path / script.BOOTED_AT_FILE).write_text(str(time.time() - 125), encoding="utf-8")
 
@@ -2505,7 +2505,7 @@ class TestBeforeTheBoot:
 
     def test_a_load_sample_before_the_boot_says_no_time(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                                         tmp_path: Path) -> None:
-        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(script, "SAMPLE_ROOT", tmp_path)
         monkeypatch.setattr(script, "capture", lambda argv, timeout=0: "")
         assert "simulator processes: 0\n" in script.memory_sample()
 
@@ -2527,3 +2527,14 @@ class TestBeforeTheBoot:
         reader.finished(5)
         out = capsys.readouterr().out
         assert out.count("phase: first test case after") == 1
+
+    def test_a_runners_tests_stop_plainly_when_the_build_left_no_xctestrun(self, script: ModuleType,
+                                                                          monkeypatch: pytest.MonkeyPatch,
+                                                                          tmp_path: Path,
+                                                                          capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        monkeypatch.setattr(script, "SAMPLE_ROOT", script.SAMPLE_ROOT)
+        run = dataclasses.replace(script.XcodeRun.from_argv(["--runner", "--action", "test-without-building"]), root=tmp_path)
+        assert run.execute_locked() == script.NO_XCTESTRUN_CODE
+        assert "the build left no .xctestrun" in capsys.readouterr().out
+        assert script.SAMPLE_ROOT == tmp_path

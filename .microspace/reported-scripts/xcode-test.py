@@ -225,6 +225,9 @@ DISABLED_PLIST:  str                 = "data/var/db/com.apple.xpc.launchd/disabl
 POSTERBOARD:     str                 = "com.apple.PosterBoard"
 # written by the wait step when the boot has finished, so each load sample says how long after the boot it is
 BOOTED_AT_FILE:  str                 = "build/booted-at"
+# the run's root, which the samples read BOOTED_AT_FILE under: set by the run, so the sample and the wait step agree
+SAMPLE_ROOT:     Path                = Path()
+NO_XCTESTRUN_CODE: int               = 74
 LOAD_LINES:      int                 = 25
 # vm_stat, sysctl and ps: the calls memory_sample makes besides LOAD_COMMANDS
 MEMORY_CALLS:    int                 = 3
@@ -655,10 +658,15 @@ class XcodeRun:
         return self.execute_locked()
 
     def execute_locked(self) -> int:
+        global SAMPLE_ROOT
+        SAMPLE_ROOT = self.root
         if self.action == PREVIEW:
             return self.preview()
         if not self.testing:
             return self.run_xcodebuild()
+        if self.runner_tests and self.xctestrun is None:
+            print(f"error: the build left no .xctestrun under {DERIVED_DATA}/Build/Products, so the tests have nothing to run from")
+            return NO_XCTESTRUN_CODE
         if not self.runner and not dyld_cache_present():
             print(f"error: the simulator's shared library cache is gone ({DYLD_CACHE}/ is empty), so SpringBoard "
                   f"would crash again and again; no simulator was booted: {REPAIR}")
@@ -858,7 +866,7 @@ def since_boot() -> str:
     How long ago the wait step saw the simulator booted, as text for a load sample; empty before that.
     """
     try:
-        return f", {round(time.time() - float(Path(BOOTED_AT_FILE).read_text(encoding='utf-8')))} s after the boot"
+        return f", {round(time.time() - float((SAMPLE_ROOT / BOOTED_AT_FILE).read_text(encoding='utf-8')))} s after the boot"
     except (OSError, ValueError):
         return ""
 

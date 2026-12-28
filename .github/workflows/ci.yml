@@ -22,7 +22,7 @@ on:
           - ipad
         default: unit
       filter:
-        description: One test class or test, or several separated by commas or by | (FXIsoscopeUITests/AgentUITests,FXIsoscopeUITests/StatesUITests, or AgentUITests|StatesUITests: a name with no / is a class of FXIsoscopeUITests), instead of the suite; each run has its own 25 min cap, so a suite too big for one runner is run as several of these; it builds only that test's target, with a 15 min build and a 5 min test
+        description: "One test class or test, or several separated by commas or by | (FXIsoscopeUITests/AgentUITests,FXIsoscopeUITests/StatesUITests, or AgentUITests|StatesUITests; a name with no / is a class of FXIsoscopeUITests), instead of the suite; each run has its own 25 min cap, so a suite too big for one runner is run as several of these; it builds only that test's target, with a 15 min build and a 25 min test"
         type: string
         default: ""
 

@@ -2,6 +2,7 @@
 Tests for the xcode-test reported script (.microspace/reported-scripts/xcode-test.py, or XCODE_TEST_SCRIPT).
 """
 
+import dataclasses
 import importlib.util
 import io
 import itertools
@@ -1358,6 +1359,105 @@ class TestEcho:
         self.run(script, monkeypatch, tmp_path, "hang", False, None, deadline=1.5)
         assert "still running" not in capsys.readouterr().out
 
+    def test_a_runner_run_samples_the_machines_load_into_its_output(self, script: ModuleType,
+                                                                    monkeypatch: pytest.MonkeyPatch,
+                                                                    tmp_path: Path) -> None:
+        monkeypatch.setattr(script, "SAMPLE_EVERY", 0.2)
+        monkeypatch.setattr(script, "load_sample", lambda: "== load ==\n")
+        output, _ = self.run(script, monkeypatch, tmp_path, "hang", True, None, deadline=1.5)
+        assert "== load ==" in output
+
+    def test_no_load_sample_without_the_flag(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                             tmp_path: Path) -> None:
+        monkeypatch.setattr(script, "SAMPLE_EVERY", 0.2)
+        monkeypatch.setattr(script, "load_sample", lambda: pytest.fail("no sampler without echo"))
+        self.run(script, monkeypatch, tmp_path, "hang", False, None, deadline=1.5)
+
+    def test_long_silence_takes_one_stack_sample_of_xcodebuild(self, script: ModuleType,
+                                                               monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        monkeypatch.setattr(script, "SILENCE_SAMPLE_AFTER", 0.3)
+        taken: list[int] = []
+        monkeypatch.setattr(script, "stack_sample", lambda pid, file: taken.append(pid) or "== stack ==\n")
+        stub = tmp_path / "quiet.py"
+        stub.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
+        output, code = script.run_watched([sys.executable, "-I", str(stub)], tmp_path, time.monotonic() + 7, None,
+                                          echo=True, sample_file=tmp_path / "s.txt")
+        assert code == script.TIMED_OUT_CODE and len(taken) == 1 and "== stack ==" in output
+
+    def test_output_is_not_silence(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+        monkeypatch.setattr(script, "SILENCE_SAMPLE_AFTER", 60.0)
+        monkeypatch.setattr(script, "stack_sample", lambda pid, file: pytest.fail("it was not silent"))
+        stub = tmp_path / "talk.py"
+        stub.write_text("print('x', flush=True)\n", encoding="utf-8")
+        script.run_watched([sys.executable, "-I", str(stub)], tmp_path, time.monotonic() + 30, None,
+                           echo=True, sample_file=tmp_path / "s.txt")
+
+
+class TestDiagnostics:
+    """
+    The hang hunt's helpers (011909): what they run and what they write.
+    """
+
+    def test_capture_names_the_command_and_gives_its_output(self, script: ModuleType) -> None:
+        text = script.capture((sys.executable, "-I", "-c", "print('hello')"))
+        assert text.startswith("$ ") and text.endswith("hello\n")
+
+    def test_capture_says_why_when_there_is_no_output(self, script: ModuleType) -> None:
+        assert "(no output:" in script.capture(("/no/such/command",))
+
+    def test_load_sample_runs_each_load_command_and_keeps_few_lines(self, script: ModuleType,
+                                                                   monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(script, "capture", lambda argv: f"$ {argv[0]}\n" + "row\n" * 100)
+        text = script.load_sample()
+        assert all(f"$ {argv[0]}" in text for argv in script.LOAD_COMMANDS)
+        assert text.count("row") == len(script.LOAD_COMMANDS) * script.LOAD_LINES
+
+    def test_stack_sample_reads_the_file_sample_wrote(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                      tmp_path: Path) -> None:
+        target = tmp_path / "build" / "s.txt"
+
+        def fake(argv: tuple[str, ...]) -> str:
+            target.write_text("the stack\n", encoding="utf-8")
+            return "$ sample\n"
+
+        monkeypatch.setattr(script, "capture", fake)
+        assert "the stack" in script.stack_sample(42, target)
+
+    def test_stack_sample_says_when_there_is_no_file(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                    tmp_path: Path) -> None:
+        monkeypatch.setattr(script, "capture", lambda argv: "$ sample\n")
+        assert "(no sample file)" in script.stack_sample(42, tmp_path / "gone" / "s.txt")
+
+    def test_the_machine_step_prints_and_starts_the_log(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                       tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        monkeypatch.setattr(script, "capture", lambda argv: f"$ {' '.join(argv)}\n")
+        run = script.XcodeRun.from_argv(["--runner", "--step", "machine"])
+        run = dataclasses.replace(run, root=tmp_path)
+        assert run.setup_step() == 0
+        assert "$ sysctl hw.ncpu hw.memsize" in capsys.readouterr().out
+        assert "$ df -h" in (tmp_path / script.LOG_FILE).read_text(encoding="utf-8")
+
+    def test_the_generic_build_has_no_simulator_to_name(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        run = script.XcodeRun.from_argv(["--runner", "--step", "generic-build", "--action", "build-for-testing",
+                                         "--only", "FXIsoscopeTests/ThermalLogTests"])
+        argv = run.to_argv()
+        assert argv[argv.index("-destination") + 1] == script.GENERIC_DESTINATION
+        assert argv[1] == "build-for-testing" and "-only-testing:FXIsoscopeTests/ThermalLogTests" in argv
+
+    def test_the_generic_build_runs_xcodebuild_and_logs_beside_the_machines_size(self, script: ModuleType,
+                                                                               monkeypatch: pytest.MonkeyPatch,
+                                                                               tmp_path: Path) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        monkeypatch.setattr(script, "run_watched", lambda *a, **k: ("compiled\n", 0))
+        run = dataclasses.replace(script.XcodeRun.from_argv(["--runner", "--step", "generic-build", "--action",
+                                                              "build-for-testing"]), root=tmp_path)
+        script.append_log(tmp_path, "== the runner's machine ==")
+        assert run.setup_step() == 0
+        log = (tmp_path / script.LOG_FILE).read_text(encoding="utf-8")
+        assert log.index("the runner's machine") < log.index("== generic-build ==\ncompiled")
+
 
 class TestPreview:
     def test_a_preview_builds_for_its_own_simulator(self, script: ModuleType) -> None:
@@ -1618,6 +1718,11 @@ class TestWorkflowLimits:
     def test_a_suite_step_outlasts_the_scripts_own_limit(self, script: ModuleType) -> None:
         for step in ("Build for testing", "Run the tests"):
             assert self.limits(step)[1] > script.RUN_TIMEOUT // 60
+
+    def test_the_build_with_no_simulator_has_a_short_limit_its_step_outlasts(self) -> None:
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        assert "--limit 10 --step generic-build" in text
+        assert self.limits("Build with no simulator") == (11, 11)
 
     @pytest.mark.parametrize(("step", "limit"), [("Build for testing", 15), ("Run the tests", 5)])
     def test_a_single_test_has_a_short_limit_and_its_step_outlasts_it(self, step: str, limit: int) -> None:

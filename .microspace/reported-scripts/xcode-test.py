@@ -155,7 +155,26 @@ IPAD_RUNNER_DEVICE: str              = "iPad Air 11-inch (M4)"
 # a GitHub Actions run: the runner is the only build tool, so it skips the build queue; the runs are unsigned
 RUNNER_ENV:      str                 = "GITHUB_ACTIONS"
 # the steps a GitHub run's own workflow steps do one by one (--step), so each shows its own time and output
-RUNNER_STEPS:    tuple[str, ...]     = ("project", "simulator")
+RUNNER_STEPS:    tuple[str, ...]     = ("project", "simulator", "machine", "generic-build")
+# the runner's hang hunt (011909): a sample of the machine's load every SAMPLE_EVERY, and after SILENCE_SAMPLE_AFTER of no
+# xcodebuild output one `sample` of its stack for SAMPLE_SECONDS; the generic build has no simulator to boot
+SAMPLE_EVERY:        Seconds         = 30.0
+SILENCE_SAMPLE_AFTER: Seconds        = 300.0
+SAMPLE_SECONDS:  int                 = 30
+SAMPLE_TIMEOUT:  Seconds             = 90.0
+SAMPLE_FILE:     str                 = "build/xcodebuild.sample.txt"
+GENERIC_DESTINATION: str             = "generic/platform=iOS Simulator"
+MACHINE_COMMANDS: tuple[tuple[str, ...], ...] = (
+    ("sysctl", "hw.ncpu", "hw.memsize"),
+    ("vm_stat",),
+    ("df", "-h"),
+)
+LOAD_COMMANDS:   tuple[tuple[str, ...], ...] = (
+    ("top", "-l", "1", "-n", "10", "-o", "mem"),
+    ("memory_pressure",),
+    ("ps", "-Ao", "pid,pcpu,rss,etime,comm", "-r"),
+)
+LOAD_LINES:      int                 = 25
 RUNNER_ARGS:     tuple[str, ...]     = ("CODE_SIGNING_ALLOWED=NO", "-skipPackagePluginValidation")
 # the whole UI suite outlives the tool call's 30-minute wait, so these are refused
 WHOLE_SUITES:    tuple[str, ...]     = ("ui", "all")
@@ -475,7 +494,7 @@ class XcodeRun:
         return ["xcodebuild", "build" if self.action == PREVIEW else self.action,
                 "-project",         PROJECT,
                 "-scheme",          SCHEME,
-                "-destination",     f"platform=iOS Simulator,name={self.device}",
+                "-destination",     GENERIC_DESTINATION if self.step == "generic-build" else f"platform=iOS Simulator,name={self.device}",
                 "-derivedDataPath", DERIVED_DATA,
                 *(["-resultBundlePath", RESULT_BUNDLE] if testing else []),
                 *(["-test-timeouts-enabled", "YES",
@@ -490,14 +509,29 @@ class XcodeRun:
 
     def setup_step(self) -> int:
         """
-        One setup part of a GitHub run, as its own workflow step: the project, or the simulator booted and ready.
+        One setup part of a GitHub run, as its own workflow step: the project, the machine's size, a build with no
+        simulator, or the simulator booted and ready.
         """
         if self.step == "project":
             print("phase: generating the project", flush=True)
             return generate_project(self.root)
+        if self.step == "machine":
+            return self.machine_size()
+        if self.step == "generic-build":
+            print("phase: building with no simulator", flush=True)
+            return self.run_xcodebuild()
         print(f"phase: booting the simulator {self.device}", flush=True)
         silence_posterboard(self.device)
         print(f"phase: simulator ready ({self.device})", flush=True)
+        return 0
+
+    def machine_size(self) -> int:
+        """
+        Print the runner's CPUs, memory and disk, and start the log with them: GitHub's set-up names only the image.
+        """
+        text = "== the runner's machine ==\n" + "".join(capture(argv) for argv in MACHINE_COMMANDS)
+        print(text, flush=True)
+        append_log(self.root, text)
         return 0
 
     def execute(self) -> int:
@@ -566,10 +600,15 @@ class XcodeRun:
         started = time.monotonic()
         if self.runner:
             print(f"phase: xcodebuild {self.action} started", flush=True)
-        output, code = run_watched(self.to_argv(), self.root, run_deadline(started), watch, echo=self.runner)
-        log = self.root / LOG_FILE
-        log.parent.mkdir(parents=True, exist_ok=True)
-        log.write_text(output, encoding="utf-8")
+        output, code = run_watched(self.to_argv(), self.root, run_deadline(started), watch, echo=self.runner,
+                                   sample_file=self.root / SAMPLE_FILE)
+        if self.runner:
+            # one log for the run's steps, so the machine's size and an earlier build stay beside this one
+            append_log(self.root, f"== {self.step or self.action} ==\n{output}")
+        else:
+            log = self.root / LOG_FILE
+            log.parent.mkdir(parents=True, exist_ok=True)
+            log.write_text(output, encoding="utf-8")
         self.took = time.monotonic() - started
         print(Report(argv=self.to_argv(), code=code, output=output, elapsed=self.took, half=self.half).to_text())
         return code
@@ -649,17 +688,57 @@ def dyld_cache_present() -> bool:
         return False
 
 
+def capture(argv: tuple[str, ...], timeout: Seconds = SAMPLE_TIMEOUT) -> str:
+    """
+    The output of one diagnostic command, or a line saying why there is none.
+    """
+    try:
+        done = subprocess.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout, check=False)
+    except (OSError, subprocess.SubprocessError) as why:
+        return f"$ {' '.join(argv)}\n(no output: {why})\n"
+    return f"$ {' '.join(argv)}\n{done.stdout}{done.stderr}"
+
+
+def append_log(root: Path, text: str) -> None:
+    log = root / LOG_FILE
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("a", encoding="utf-8") as out:
+        out.write(text if text.endswith("\n") else text + "\n")
+
+
+def load_sample() -> str:
+    """
+    The machine's load now: the top memory users, the memory pressure and the busiest processes.
+    """
+    parts = (capture(argv).splitlines()[: LOAD_LINES + 1] for argv in LOAD_COMMANDS)
+    return "== load ==\n" + "\n".join("\n".join(lines) for lines in parts) + "\n"
+
+
+def stack_sample(pid: int, sample_file: Path) -> str:
+    """
+    What xcodebuild is doing, from macOS's `sample` over SAMPLE_SECONDS.
+    """
+    sample_file.parent.mkdir(parents=True, exist_ok=True)
+    said = capture(("sample", str(pid), str(SAMPLE_SECONDS), "-file", str(sample_file)))
+    body = sample_file.read_text(encoding="utf-8", errors="replace") if sample_file.is_file() else "(no sample file)"
+    return f"== xcodebuild silent: stack sample ==\n{said}{body}\n"
+
+
 def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatch | None,
-                echo: bool = False) -> tuple[str, int]:
+                echo: bool = False, sample_file: Path | None = None) -> tuple[str, int]:
     """
     Run xcodebuild to its end, unless a SpringBoard crash or the deadline comes first: either kills it.
     With echo, each result line (RESULT_LINE) and phase change (PHASE_LINES) is printed as xcodebuild writes it, and a
     heartbeat line every HEARTBEAT_EVERY of silence, for a log read while the run goes.
+    With echo, the log also gets a load sample every SAMPLE_EVERY, and one stack sample of xcodebuild (to sample_file)
+    after SILENCE_SAMPLE_AFTER of no output from it.
     """
     # in this script's process group, never a session of its own: MICA ends the group when it ends the script
     proc = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                             errors="replace")
     reader = EchoReader.start(proc) if echo else None
+    next_sample = time.monotonic() + SAMPLE_EVERY
+    stack_taken = False
     try:
         while True:
             if reader:
@@ -675,6 +754,12 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
                     pass
             if reader and reader.quiet_for() >= HEARTBEAT_EVERY:
                 reader.beat()
+            if reader and time.monotonic() >= next_sample:
+                reader.lines.append(load_sample())
+                next_sample = time.monotonic() + SAMPLE_EVERY
+            if reader and sample_file and not stack_taken and reader.silent_for() >= SILENCE_SAMPLE_AFTER:
+                stack_taken = True
+                reader.lines.append(stack_sample(proc.pid, sample_file))
             if watch and (crash := watch.first_crash()):
                 return killed(proc, f"error: SpringBoard crashed in the simulator ({crash.name}), so the run was "
                                     f"stopped at its first crash; the shared library cache may be gone: {REPAIR}",
@@ -701,6 +786,8 @@ class EchoReader:
     lines:   list[str]
     started: Seconds = field(default_factory=time.monotonic)
     spoke:   Seconds = field(default_factory=time.monotonic)
+    # when xcodebuild last wrote a line (a heartbeat moves `spoke`, never this)
+    heard:   Seconds = field(default_factory=time.monotonic)
     phase:   str     = "building"
 
     @classmethod
@@ -713,6 +800,7 @@ class EchoReader:
         def read() -> None:
             for line in stream:
                 lines.append(line)
+                reader.heard = time.monotonic()
                 if RESULT_LINE.match(line):
                     reader.say(line.rstrip())
                 elif phase := next((said for pattern, said in PHASE_LINES if pattern.match(line)), None):
@@ -729,6 +817,9 @@ class EchoReader:
 
     def quiet_for(self) -> Seconds:
         return time.monotonic() - self.spoke
+
+    def silent_for(self) -> Seconds:
+        return time.monotonic() - self.heard
 
     def beat(self) -> None:
         last = self.lines[-1].strip()[:100] if self.lines else "nothing yet"

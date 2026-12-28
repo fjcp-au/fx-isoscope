@@ -330,6 +330,44 @@ jobs:
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step simulator --suite "$SUITE"
           fi
 
+      # 020350: run 52360933201 (ipad) still had a load of 614 at its first test after the simulator's own jobs were
+      # stripped: the biggest users left were the simulator's diagnosticd and apsd, the host's diagnosticd, spindump and
+      # ReportCrash. Stop what the tests do not use, print what was stopped, then wait (up to 3 min) for the load to fall.
+      # Every call may fail, none changes the result.
+      - name: Calm the host and the simulator before the tests
+        timeout-minutes: 6
+        continue-on-error: true
+        run: |
+          udid=$(xcrun simctl list devices booted | grep -Eo '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}' | head -n 1)
+          echo "booted simulator: ${udid:-none}"
+          echo "load before: $(sysctl -n vm.loadavg)"
+          for service in com.apple.ReportCrash.Root com.apple.ReportCrash.Self com.apple.ReportCrash.SafetyNet \
+                         com.apple.spindump_agent com.apple.spindump com.apple.crashreportcopymobile; do
+            sudo -n launchctl disable system/$service 2>&1 | head -n 1 || true
+            sudo -n launchctl bootout system/$service 2>&1 | head -n 1 || true
+          done
+          sudo -n launchctl bootout gui/$(id -u)/com.apple.ReportCrash 2>&1 | head -n 1 || true
+          sudo -n pkill -9 -x spindump || true
+          sudo -n pkill -9 -x ReportCrash || true
+          if [ -n "$udid" ]; then
+            for service in com.apple.apsd com.apple.diagnosticd com.apple.analyticsd com.apple.symptomsd \
+                           com.apple.trustd.agent com.apple.CrashReporterSupportHelper com.apple.ReportCrash \
+                           com.apple.nsurlsessiond com.apple.duetexpertd com.apple.coreduetd com.apple.biomed; do
+              xcrun simctl spawn "$udid" launchctl disable system/$service 2>&1 | head -n 1 || true
+              xcrun simctl spawn "$udid" launchctl bootout system/$service 2>&1 | head -n 1 || true
+              echo "simulator service $service: stopped"
+            done
+          fi
+          for i in $(seq 1 18); do
+            load=$(sysctl -n vm.loadavg | awk '{print int($2)}')
+            echo "wait $i: load $load, simulator processes $(ps -Ao comm | grep -c CoreSimulator/Profiles || true)"
+            [ "$load" -lt 30 ] && break
+            sudo -n pkill -9 -x spindump || true
+            sleep 10
+          done
+          echo "load after: $(sysctl -n vm.loadavg)"
+          ps -Ao pid,pcpu,rss,comm -r | head -n 12 | cut -c1-160
+
       - name: Run the tests
         timeout-minutes: ${{ inputs.filter != '' && 16 || 30 }}
         env:

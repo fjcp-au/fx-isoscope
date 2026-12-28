@@ -92,6 +92,28 @@ jobs:
         continue-on-error: true
         run: sudo -n mdutil -a -i off
 
+      # 011909: Bitwarden's runner tune-up (the services it switches off), each allowed to fail; and Xcode's build system
+      # ignoring a changed file system device or inode number
+      - name: Switch off the runner's background services
+        timeout-minutes: 1
+        continue-on-error: true
+        run: |
+          sudo -n mdutil -a -d || true
+          for service in spotlightknowledged metadata.mds metadata.mds.index metadata.mds.scan; do
+            sudo -n launchctl disable system/com.apple.$service || true
+            sudo -n launchctl bootout system/com.apple.$service || true
+          done
+          sudo -n launchctl bootout system/com.apple.metadata.mdwrite || true
+          for service in ReportCrash ReportCrash.Root ecosystemanalyticsd; do
+            sudo -n launchctl disable system/com.apple.$service || true
+            sudo -n launchctl bootout system/com.apple.$service || true
+          done
+          sudo -n pkill -SIGKILL spotlightknowledged || true
+          sudo -n pkill -SIGKILL -f "Metadata.framework/Versions/A/Support/mds" || true
+          sudo -n pkill -SIGKILL ecosystemd || true
+          defaults write com.apple.CrashReporter DialogType none || true
+          defaults write com.apple.dt.XCBuild IgnoreFileSystemDeviceInodeChanges -bool YES || true
+
       # 011909: a cache of the simulators' device set after a first start, so a later run skips that start's set-up;
       # restored before any simctl call, since the first call starts CoreSimulator. Saved at the job's end, pass or fail
       - name: Key for the simulator cache
@@ -124,7 +146,7 @@ jobs:
         run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step trim-runtimes
 
       - name: Show the runner's setup
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: |
           xcodebuild -version
           xcrun simctl list runtimes

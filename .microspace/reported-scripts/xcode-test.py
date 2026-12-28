@@ -199,11 +199,19 @@ LOAD_LINES:      int                 = 25
 # the runner has 3 CPUs and 7 GB: its first diagnostic run (011909) showed a load of 77 and no memory left, so xcodebuild
 # runs fewer jobs at once, and the build with no simulator makes arm64 only (a generic destination builds every arch)
 RUNNER_JOBS:     str                 = "2"
-RUNNER_ARGS:     tuple[str, ...]     = ("-jobs", RUNNER_JOBS, "CODE_SIGNING_ALLOWED=NO", "-skipPackagePluginValidation")
+# no index store (nothing reads it on a runner), no macro prompt, and the plugin check skipped
+RUNNER_ARGS:     tuple[str, ...]     = ("-jobs", RUNNER_JOBS, "CODE_SIGNING_ALLOWED=NO", "-skipPackagePluginValidation",
+                                          "-skipMacroValidation", "COMPILER_INDEX_STORE_ENABLE=NO")
 GENERIC_ARGS:    tuple[str, ...]     = ("ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO")
 # the tests step only printed "Resolve Package Graph" for 5 min on the loaded runner (run 52231111130); the build for
 # testing has resolved the packages already, so the tests step neither resolves nor looks for updates
-NO_RESOLVE_ARGS: tuple[str, ...]     = ("-disableAutomaticPackageResolution", "-skipPackageUpdates")
+# (-onlyUsePackageVersionsFromResolvedFile needs a Package.resolved, which the repo does not commit, so the generic build,
+# which makes it, never gets these)
+NO_RESOLVE_ARGS: tuple[str, ...]     = ("-disableAutomaticPackageResolution", "-skipPackageUpdates",
+                                          "-onlyUsePackageVersionsFromResolvedFile")
+RESOLVED_ACTIONS: tuple[str, ...]    = ("build-for-testing", "test-without-building")
+# how long run_watched waits for a sample still being taken when the run ends, so its output still reaches the log
+SAMPLER_JOIN:    Seconds             = 5.0
 # the whole UI suite outlives the tool call's 30-minute wait, so these are refused
 WHOLE_SUITES:    tuple[str, ...]     = ("ui", "all")
 WHOLE_REFUSAL:   str                 = "the UI suite runs in two halves: `ui-1`, then `ui-2`"
@@ -536,7 +544,8 @@ class XcodeRun:
                 *(f"-skip-testing:{skip}" for skip in self.skips),
                 *(GENERIC_ARGS if self.step == "generic-build" else ()),
                 *(RUNNER_ARGS if self.runner else ()),
-                *(NO_RESOLVE_ARGS if self.runner and self.action == "test-without-building" else ())]
+                *(NO_RESOLVE_ARGS if self.runner and self.step != "generic-build" and self.action in RESOLVED_ACTIONS else ()),
+                *(["-parallel-testing-enabled", "NO"] if self.runner and testing and not self.parallel else [])]
 
     def setup_step(self) -> int:
         """
@@ -813,6 +822,10 @@ class Sampler:
         self.thread = threading.Thread(target=lambda: self.runlog.add(self.reader, take()), daemon=True)
         self.thread.start()
 
+    def join(self, timeout: Seconds) -> None:
+        if self.thread is not None:
+            self.thread.join(timeout)
+
 
 def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatch | None,
                 echo: bool = False, runlog: RunLog | None = None) -> tuple[str, int]:
@@ -865,6 +878,8 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
                 return killed(proc, f"error: xcodebuild timed out after {RUN_TIMEOUT // 60} min and was killed",
                               TIMED_OUT_CODE, reader)
     finally:
+        if sampler:
+            sampler.join(SAMPLER_JOIN)
         # a kill of this script (SIGTERM, SIGINT, SIGHUP) takes the build with it
         if proc.poll() is None:
             # MICA KILLs this script's process group 3 s after its TERM (spawn.rs's KILL_GRACE), xcodebuild's children

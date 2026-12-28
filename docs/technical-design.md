@@ -921,7 +921,10 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
     - a runner run passes `-jobs 2` (`RUNNER_JOBS`)
     - the runner's tests step skips package resolution (`NO_RESOLVE_ARGS`)
         - seen: run 52231111130's tests step printed only "Resolve Package Graph" for 5 min on the loaded runner
-        - changed: it adds `-disableAutomaticPackageResolution -skipPackageUpdates`, since the build for testing has resolved the packages already
+        - changed: the build for testing and the tests step add `-disableAutomaticPackageResolution -skipPackageUpdates -onlyUsePackageVersionsFromResolvedFile`, since the build with no simulator has resolved the packages already (that build itself gets none: `Package.resolved` is not committed)
+        - changed: every runner build adds `-skipMacroValidation` and `COMPILER_INDEX_STORE_ENABLE=NO`; a runner's test action adds `-parallel-testing-enabled NO`
+        - changed: a step switches off the runner's background services (Bitwarden's runner tune-up: Spotlight's daemons, crash reporting, ecosystem analytics; each allowed to fail) and sets `IgnoreFileSystemDeviceInodeChanges` for Xcode's build system
+        - changed: a run's end waits `SAMPLER_JOIN` (5 s) for a sample still being taken, so its output reaches the log
     - a quieter runner for the tests (run 52238001904: the tests step was killed at 5 min with no test printed)
         - seen: with the simulator booted, load stayed near 500, 97 MB of memory were free and the machine was swapping
         - changed: a step stops Spotlight indexing (`mdutil`, failure allowed), and `--step simulator` switches off simulator services the tests never use (`QUIET_SERVICES`, one short call each, failures ignored, the calls stopping at the wait's deadline)

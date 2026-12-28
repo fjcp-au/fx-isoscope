@@ -309,7 +309,9 @@ class TestArguments:
         monkeypatch.setenv(script.RUNNER_ENV, "true")
         run = script.XcodeRun.from_argv(["--runner", "--suite", "unit"])
         assert run.runner and run.item is None
-        assert run.to_argv()[-2:] == ["CODE_SIGNING_ALLOWED=NO", "-skipPackagePluginValidation"]
+        assert all(arg in run.to_argv() for arg in script.RUNNER_ARGS)
+        assert {"CODE_SIGNING_ALLOWED=NO", "-skipPackagePluginValidation", "-skipMacroValidation",
+                "COMPILER_INDEX_STORE_ENABLE=NO"} <= set(script.RUNNER_ARGS)
         assert "CODE_SIGNING_ALLOWED=NO" not in argv_of(script, "--suite", "unit")
 
     def test_a_runner_builds_for_testing_on_its_suites_simulator(self, script: ModuleType,
@@ -319,7 +321,7 @@ class TestArguments:
         argv = run.to_argv()
         assert argv[1] == "build-for-testing"
         assert "platform=iOS Simulator,name=iPad Air 11-inch (M4)" in argv
-        assert argv[-2:] == ["CODE_SIGNING_ALLOWED=NO", "-skipPackagePluginValidation"]
+        assert all(arg in argv for arg in script.RUNNER_ARGS)
         assert tests_named(argv) == ["-only-testing:FXIsoscopeUITests/IPadLayoutUITests"], "only its suite's target"
 
     def test_a_local_build_for_testing_still_takes_no_suite(self, script: ModuleType,
@@ -1687,6 +1689,19 @@ class TestEcho:
                            echo=True, runlog=script.RunLog(tmp_path, tmp_path / "s.txt"))
         assert len(taken) == 1, "a third of the limit, not the fixed 300 s"
 
+    def test_a_slow_sample_still_reaches_the_log_after_the_run_ends(self, script: ModuleType,
+                                                                    monkeypatch: pytest.MonkeyPatch,
+                                                                    tmp_path: Path) -> None:
+        monkeypatch.setattr(script, "SAMPLE_EVERY", 0.05)
+        monkeypatch.setattr(script, "WATCH_EVERY", 0.1)
+        monkeypatch.setattr(script, "LOAD_TIMEOUT", 0.01)
+        monkeypatch.setattr(script, "load_sample", lambda: time.sleep(0.6) or "== slow sample ==\n")
+        stub = tmp_path / "short.py"
+        stub.write_text("import time\ntime.sleep(0.4)\n", encoding="utf-8")
+        script.run_watched([sys.executable, "-I", str(stub)], tmp_path, time.monotonic() + 30, None,
+                           echo=True, runlog=script.RunLog(tmp_path, tmp_path / "s.txt"))
+        assert "== slow sample ==" in (tmp_path / script.LOG_FILE).read_text(encoding="utf-8")
+
     def test_output_is_not_silence(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.setattr(script, "SILENCE_SAMPLE_AFTER", 60.0)
         monkeypatch.setattr(script, "stack_sample", lambda pid, file: pytest.fail("it was not silent"))
@@ -1755,12 +1770,27 @@ class TestDiagnostics:
         assert argv[argv.index("-jobs") + 1] == script.RUNNER_JOBS
         assert "ARCHS=arm64" not in argv, "only the build with no simulator is arm64 only"
 
-    @pytest.mark.parametrize(("action", "skips"), [("test-without-building", True), ("build-for-testing", False)])
-    def test_only_the_runners_tests_step_skips_package_resolution(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
-                                                                  action: str, skips: bool) -> None:
+    @pytest.mark.parametrize(("action", "skips"), [("test-without-building", True), ("build-for-testing", True),
+                                                  ("build", False)])
+    def test_the_runners_test_builds_use_only_the_resolved_packages(self, script: ModuleType,
+                                                                    monkeypatch: pytest.MonkeyPatch,
+                                                                    action: str, skips: bool) -> None:
         monkeypatch.setenv(script.RUNNER_ENV, "true")
         argv = script.XcodeRun.from_argv(["--runner", "--action", action]).to_argv()
         assert all(arg in argv for arg in script.NO_RESOLVE_ARGS) is skips
+        assert "-onlyUsePackageVersionsFromResolvedFile" in script.NO_RESOLVE_ARGS
+
+    def test_the_build_with_no_simulator_resolves_the_packages_itself(self, script: ModuleType,
+                                                                      monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        argv = script.XcodeRun.from_argv(["--runner", "--step", "generic-build"]).to_argv()
+        assert not any(arg in argv for arg in script.NO_RESOLVE_ARGS), "Package.resolved is not committed"
+
+    def test_a_runner_runs_its_tests_one_at_a_time(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        argv = script.XcodeRun.from_argv(["--runner", "--action", "test-without-building"]).to_argv()
+        assert argv[argv.index("-parallel-testing-enabled") + 1] == "NO"
+        assert "-parallel-testing-enabled" not in script.XcodeRun.from_argv(["--runner", "--action", "build"]).to_argv()
 
     def test_the_build_with_no_simulator_makes_arm64_only(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(script.RUNNER_ENV, "true")
@@ -2126,6 +2156,15 @@ class TestWorkflowLimits:
         step = text[text.index("- name: Stop Spotlight indexing"):].split("\n\n")[0]
         assert "continue-on-error: true" in step and "mdutil -a -i off" in step
         assert text.index("Stop Spotlight indexing") < text.index("- name: Build with no simulator")
+
+    def test_background_services_go_off_in_their_own_timed_step_that_may_fail(self) -> None:
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        step = text[text.index("- name: Switch off the runner's background services"):].split("\n\n")[0]
+        assert "continue-on-error: true" in step
+        assert "IgnoreFileSystemDeviceInodeChanges -bool YES" in step and "mdutil -a -d" in step
+        assert all(line.endswith("|| true") for line in step.splitlines() if "sudo -n" in line and "do" not in line.split())
+        assert self.limits("Switch off the runner's background services") == (1, 1)
+        assert text.index("Switch off the runner's") < text.index("- name: Build with no simulator")
 
     def test_the_job_outlasts_its_steps(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")

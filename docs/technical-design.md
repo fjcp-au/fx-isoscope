@@ -896,6 +896,10 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
     - the first diagnostic run (011909, run 52219073559) found a starved runner
         - it has 3 CPUs and 7 GB, a load of 77 and no memory left
         - the build was compiling, but slowly
+    - the second run (52222047727) built with no simulator in 8 min, then "Boot the simulator" hit its 10 min limit with no output between the last two lines
+        - `simctl` kept silent when a call timed out (`SIMCTL_TIMEOUT` 120 s), so the boot step's calls could each stall unseen
+        - a `simctl` call that takes `SLOW_SIMCTL` or more, or gets no answer, now prints a line, with a load sample after a silent one
+        - the machine step also lists the available simulators, to show whether a name matches several devices
     - a runner run passes `-jobs 2` (`RUNNER_JOBS`)
     - the build with no simulator makes arm64 only (`ARCHS=arm64`)
     - the run's deadline (`RUN_TIMEOUT`) counts from the script's own start when there is no build queue, so the setup before xcodebuild counts too; a kill for it names the phase it stopped in, and the heartbeat names the current phase

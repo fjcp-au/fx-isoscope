@@ -111,6 +111,7 @@ SCRIPT_STARTED:  float               = time.time()
 # a UI half that takes longer has grown past a fair share of RUN_TIMEOUT: its report says to move a class
 REBALANCE_AFTER: int                 = 1200
 SIMCTL_TIMEOUT:  int                 = 120
+SLOW_SIMCTL:     Seconds             = 10.0
 # with the simulator's shared library cache gone, SpringBoard crash-loops, each crash a dialog on the user's screen (5 Dec)
 DYLD_CACHE:      Path                = Path("/Library/Developer/CoreSimulator/Caches/dyld")
 REPAIR:          str                 = "repair it with the `sim-repair` script (backlog item 154028), then run again"
@@ -171,6 +172,7 @@ MACHINE_COMMANDS: tuple[tuple[str, ...], ...] = (
     ("sysctl", "hw.ncpu", "hw.memsize"),
     ("vm_stat",),
     ("df", "-h"),
+    ("xcrun", "simctl", "list", "devices", "available"),
 )
 LOAD_COMMANDS:   tuple[tuple[str, ...], ...] = (
     ("top", "-l", "1", "-n", "10", "-o", "mem"),
@@ -1022,11 +1024,20 @@ def simctl_checked(*args: str, env: dict[str, str] | None = None) -> tuple[int, 
 
 
 def simctl(*args: str) -> str:
+    """
+    simctl's output when it succeeds. A call that takes SLOW_SIMCTL or more, or gets no answer, says so, with the
+    machine's load after a silent one: on a starved runner each call can stall for its whole limit (011909).
+    """
+    started = time.monotonic()
     try:
         proc = subprocess.run(["xcrun", "simctl", *args], capture_output=True, text=True, errors="replace",
                               timeout=SIMCTL_TIMEOUT)
     except subprocess.TimeoutExpired:
+        print(f"simctl {' '.join(args[:2])}: no answer within {SIMCTL_TIMEOUT} s\n{load_sample()}", flush=True)
         return ""
+    took = time.monotonic() - started
+    if took >= SLOW_SIMCTL:
+        print(f"simctl {' '.join(args[:2])}: {took:.0f} s (exit {proc.returncode})", flush=True)
     return proc.stdout if proc.returncode == 0 else ""
 
 

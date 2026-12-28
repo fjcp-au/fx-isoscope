@@ -28,6 +28,8 @@ on:
 
 permissions:
   contents: read
+  # 011909: the tests step posts a short commit status every 30 s, so a run whose runner dies still leaves its last state
+  statuses: write
 
 concurrency:
   group: ci-${{ github.ref }}-${{ inputs.suite }}-${{ inputs.filter }}
@@ -179,7 +181,21 @@ jobs:
         env:
           SUITE: ${{ inputs.suite }}
           FILTER: ${{ inputs.filter }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          heartbeat() {
+            while sleep 30; do
+              last=$(tail -n 1 build/xcode-test.log 2>/dev/null | tr -d '"\\' | cut -c1-70)
+              load=$(sysctl -n vm.loadavg | awk '{print $2}')
+              free=$(vm_stat | awk '/Pages free/ {printf "%d", $3 * 16384 / 1048576}')
+              curl -s --max-time 10 -X POST -H "Authorization: Bearer $GH_TOKEN" \
+                "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+                -d "{\"state\":\"pending\",\"context\":\"heartbeat\",\"description\":\"load $load free ${free}MB: $last\"}" > /dev/null || true
+            done
+          }
+          heartbeat &
+          beat=$!
+          trap 'kill $beat' EXIT
           if [ -n "$FILTER" ]; then
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 5 --action test-without-building --only "$FILTER"
           else

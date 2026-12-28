@@ -925,6 +925,7 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
     - `ci.yml` runs the run as separate workflow steps, each with its own `timeout-minutes` (135817), so a hang shows where it is
         - the runner's setup listing (Xcode version, runtimes, devices)
         - a step that prints why the simulators are saved or not (the cache hit, the wait's and the shutdown's outcome)
+        - the tests step posts a short commit status named `heartbeat` every 30 s (load, free memory, the log's last line), so a run whose runner dies still shows its last state; the workflow has `statuses: write` for it
         - `--runner --step project`: generate the project
         - `--runner --step simulator`: boot the suite's simulator
         - `--runner --action build-for-testing`, then `--runner --action test-without-building`

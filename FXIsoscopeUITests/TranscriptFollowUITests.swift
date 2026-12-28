@@ -312,9 +312,12 @@ final class TranscriptFollowUITests: DemoUITestCase {
   }
 
   func testAFlingIntoTheBounceFollows() {
+    // Up to 30 flings, each seconds long on GitHub's 3-CPU runner (see the drag test).
+    executionTimeAllowance = 240
+    let giveUp = Date().addingTimeInterval(180)
     openStreaming()
     holdIt()
-    for _ in 0..<30 where capsule.exists { scroll.swipeUp(velocity: .fast) }
+    for _ in 0..<30 where capsule.exists && Date() < giveUp { scroll.swipeUp(velocity: .fast) }
     assertFollowing("a fling past the bottom")
   }
 

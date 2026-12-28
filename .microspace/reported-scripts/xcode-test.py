@@ -138,8 +138,6 @@ PHASE_LINES:     tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^\*\* (TEST )?BUILD FAILED \*\*"),               "build failed"),
     (re.compile(r"^Test Suite '(All|Selected) tests' started"),   "build done, testing started"),
 )
-# the lines of xcodebuild's output a GitHub run shows as they come: each test's and suite's result, and the totals
-RESULT_LINE:     re.Pattern[str]     = re.compile(r"^(Test (Case|Suite) .* (passed|failed)|\s*Executed \d+ tests?|[✔✘] )")
 SAFE_NAME:       re.Pattern[str]     = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_/ .-]*$")
 FAILURE_MARKERS: tuple[str, ...]     = (" error: ", "** BUILD FAILED **", "** TEST FAILED **", "✘", "' failed (")
 WARNING_MARKER:  str                 = " warning: "

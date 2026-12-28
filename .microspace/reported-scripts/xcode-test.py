@@ -385,12 +385,21 @@ class XcodeRun:
         parser.add_argument("--worktree", default=None)
         parser.add_argument("--runner",   action="store_true")
         parser.add_argument("--step",     default=None, choices=RUNNER_STEPS)
+        parser.add_argument("--limit",    default=None, type=int)
         parser.add_argument("--local",    default="true", choices=["true", "false"])
         args = parser.parse_args(argv)
         if args.runner and os.environ.get(RUNNER_ENV) != "true":
             parser.error(f"--runner is for GitHub Actions only ({RUNNER_ENV} is not true): a local run goes through the build queue")
         if args.step and not args.runner:
             parser.error("--step is for a GitHub run's own workflow steps: give --runner")
+        if args.limit is not None:
+            if not args.runner:
+                parser.error("--limit is for a GitHub run's own workflow steps: give --runner")
+            if args.limit < 1:
+                parser.error("--limit is a number of minutes, 1 or more")
+            # a shorter run limit for this script's run: the kill message and the heartbeat's log come before the step's own
+            global RUN_TIMEOUT
+            RUN_TIMEOUT = args.limit * 60
         if args.runner and args.worktree:
             parser.error("--runner builds the checkout it runs in: give no --worktree")
         root = WORKSPACE_ROOT

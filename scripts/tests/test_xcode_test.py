@@ -1605,15 +1605,50 @@ class TestWorkflowLimits:
 
     WORKFLOW: Path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
 
-    @pytest.mark.parametrize("step", ["Build for testing", "Run the tests"])
-    def test_a_step_outlasts_the_scripts_own_limit(self, script: ModuleType, step: str) -> None:
+    def limits(self, step: str) -> tuple[int, int]:
+        """
+        A step's limit for one test and for a suite (the same when it has one number).
+        """
         text  = self.WORKFLOW.read_text(encoding="utf-8")
-        found = re.search(rf"- name: {step}\n\s+timeout-minutes: (\d+)", text)
+        found = re.search(rf"- name: {step}\n(?:\s+#.*\n)*\s+timeout-minutes: (.+)\n", text)
         assert found, f"no timeout-minutes on the step {step}"
-        assert int(found.group(1)) > script.RUN_TIMEOUT // 60
+        numbers = [int(number) for number in re.findall(r"\d+", found.group(1))]
+        return numbers[0], numbers[-1]
+
+    def test_a_suite_step_outlasts_the_scripts_own_limit(self, script: ModuleType) -> None:
+        for step in ("Build for testing", "Run the tests"):
+            assert self.limits(step)[1] > script.RUN_TIMEOUT // 60
+
+    @pytest.mark.parametrize(("step", "limit"), [("Build for testing", 15), ("Run the tests", 5)])
+    def test_a_single_test_has_a_short_limit_and_its_step_outlasts_it(self, step: str, limit: int) -> None:
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        assert f"--runner --limit {limit} --action" in text
+        assert self.limits(step)[0] == limit + 1
 
     def test_the_job_outlasts_its_steps(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")
         job   = re.search(r"^    timeout-minutes: (\d+)", text, re.MULTILINE)
-        steps = sum(int(minutes) for minutes in re.findall(r"^        timeout-minutes: (\d+)", text, re.MULTILINE))
+        steps = sum(max(map(int, re.findall(r"\d+", minutes)))
+                    for minutes in re.findall(r"^        timeout-minutes: (.+)", text, re.MULTILINE))
         assert job and int(job.group(1)) > steps
+
+
+class TestLimit:
+    """
+    --limit shortens one GitHub step's own run limit.
+    """
+
+    def test_the_limit_sets_the_run_timeout(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        monkeypatch.setattr(script, "RUN_TIMEOUT", script.RUN_TIMEOUT)
+        script.XcodeRun.from_argv(["--runner", "--limit", "15", "--action", "build-for-testing", "--only", "FXIsoscopeTests/ThermalLogTests"])
+        assert script.RUN_TIMEOUT == 900
+
+    def test_the_limit_needs_the_runner(self, script: ModuleType) -> None:
+        with pytest.raises(SystemExit):
+            script.XcodeRun.from_argv(["--limit", "5", "--item", "none"])
+
+    def test_the_limit_is_at_least_a_minute(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("GITHUB_ACTIONS", "true")
+        with pytest.raises(SystemExit):
+            script.XcodeRun.from_argv(["--runner", "--limit", "0"])

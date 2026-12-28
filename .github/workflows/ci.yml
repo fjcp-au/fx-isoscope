@@ -22,7 +22,7 @@ on:
           - ipad
         default: unit
       filter:
-        description: One test class or test (FXIsoscopeUITests/StatesUITests), instead of the suite
+        description: One test class or test (FXIsoscopeTests/ThermalLogTests, the smallest), instead of the suite; it builds only that test's target, with a 15 min build and a 5 min test
         type: string
         default: ""
 
@@ -101,25 +101,26 @@ jobs:
           fi
 
       - name: Build for testing
-        timeout-minutes: 30
+        # one test gets a short limit (the script's own, 15 min, then this one); the suites keep 30
+        timeout-minutes: ${{ inputs.filter != '' && 16 || 30 }}
         env:
           SUITE: ${{ inputs.suite }}
           FILTER: ${{ inputs.filter }}
         run: |
           if [ -n "$FILTER" ]; then
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action build-for-testing --only "$FILTER"
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 15 --action build-for-testing --only "$FILTER"
           else
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action build-for-testing --suite "$SUITE"
           fi
 
       - name: Run the tests
-        timeout-minutes: 30
+        timeout-minutes: ${{ inputs.filter != '' && 6 || 30 }}
         env:
           SUITE: ${{ inputs.suite }}
           FILTER: ${{ inputs.filter }}
         run: |
           if [ -n "$FILTER" ]; then
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action test-without-building --only "$FILTER"
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 5 --action test-without-building --only "$FILTER"
           else
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action test-without-building --suite "$SUITE"
           fi

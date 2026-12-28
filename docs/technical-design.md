@@ -898,6 +898,8 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
         - `--runner --action build-for-testing`, then `--runner --action test-without-building`
         - each takes the same `--suite` or `--only`, which names the simulator
         - the job sets `PYTHONUNBUFFERED`
+        - the build and test steps allow 30 min, just over the script's own 29 min limit, so the script's "timed out in phase" message and its log come first
+        - the job allows 90 min, which covers the steps and the setup before them
     - the `ipad` suite runs `IPadLayoutUITests` on `iPad Air 11` (`iPad Air 11-inch (M4)` on the runner image) and refuses a `device`
     - `build`, `build-for-testing`, `test-without-building` and `preview` always run on this Mac; `device` and `parallel` stay local
     - GitHub needs the sibling `fx-scopekit` public (the workflow checks it out with no token) and builds with XcodeGen pinned by version and checksum

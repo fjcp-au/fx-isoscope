@@ -36,7 +36,7 @@ concurrency:
 jobs:
   test:
     runs-on: xcode-27
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
       # so the steps' output shows as it is written, not when a buffer fills
@@ -101,7 +101,7 @@ jobs:
           fi
 
       - name: Build for testing
-        timeout-minutes: 25
+        timeout-minutes: 30
         env:
           SUITE: ${{ inputs.suite }}
           FILTER: ${{ inputs.filter }}
@@ -113,7 +113,7 @@ jobs:
           fi
 
       - name: Run the tests
-        timeout-minutes: 25
+        timeout-minutes: 30
         env:
           SUITE: ${{ inputs.suite }}
           FILTER: ${{ inputs.filter }}

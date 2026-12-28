@@ -404,10 +404,18 @@ jobs:
           heartbeat() {
             while sleep 30; do post pending; done
           }
+          # 020350: who uses the CPU while the tests run, every 30 s, kept as an artifact (the app, or the machine?)
+          sampler() {
+            while sleep 30; do
+              { date; sysctl -n vm.loadavg; ps -Ao pid,pcpu,rss,etime,comm -r | head -n 15 | cut -c1-200; } >> build/sampler.log
+            done
+          }
+          sampler &
+          samp=$!
           heartbeat &
           beat=$!
           # the last status carries the step's result; a runner that dies leaves its last pending one
-          trap 'code=$?; kill $beat; if [ $code -eq 0 ]; then post success; else post failure; fi' EXIT
+          trap 'code=$?; kill $beat $samp; if [ $code -eq 0 ]; then post success; else post failure; fi' EXIT
           if [ -n "$FILTER" ]; then
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 15 --action test-without-building --only "$FILTER"
           else
@@ -422,6 +430,20 @@ jobs:
         continue-on-error: true
         run: xcrun simctl shutdown all
 
+      # 020350: hang and crash reports of the host and of the simulators (spindump's, the app's), for the tester to read
+      - name: Collect the hang and crash reports
+        timeout-minutes: 2
+        if: always()
+        continue-on-error: true
+        run: |
+          mkdir -p build/reports/host build/reports/simulators
+          cp -R ~/Library/Logs/DiagnosticReports/. build/reports/host/ 2>/dev/null || true
+          cp -R /Library/Logs/DiagnosticReports/. build/reports/host/ 2>/dev/null || true
+          for dir in ~/Library/Developer/CoreSimulator/Devices/*/data/Library/Logs/CrashReporter; do
+            [ -d "$dir" ] && cp -R "$dir"/. build/reports/simulators/ 2>/dev/null || true
+          done
+          ls -R build/reports | head -n 60
+
       - name: Keep the log and results
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -430,5 +452,7 @@ jobs:
           path: |
             fx-isoscope/build/xcode-test.log
             fx-isoscope/build/tests.xcresult
+            fx-isoscope/build/sampler.log
+            fx-isoscope/build/reports
           if-no-files-found: ignore
           retention-days: 7

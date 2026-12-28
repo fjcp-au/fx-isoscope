@@ -2277,6 +2277,7 @@ class TestWorkflowLimits:
 
     def test_the_cache_is_restored_before_the_first_simulator_call_which_is_timed_alone(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")
+        text  = text[text.index("\n  test:\n"):]
         order = [text.index(part) for part in ("path: ~/Library/Developer/CoreSimulator/Devices",
                                                "- name: First simulator call", "- name: Show the runner's setup")]
         assert order == sorted(order)
@@ -2307,7 +2308,7 @@ class TestWorkflowLimits:
             assert "if: always() && steps." in step and "cache-hit != 'true'" in step
             assert "continue-on-error: true" in step, "a failed save must not fail the job"
         assert self.limits("Save the simulators") == (3, 3) and self.limits("Save the build") == (2, 2)
-        assert text.index("- name: Run the tests") < text.index("- name: Save the build"), "a save before the tests loads the runner"
+        assert text.index("- name: Hand the build to the tests") < text.index("- name: Save the build"), "a save before the hand-over loads the runner"
         assert text.index("- name: Save the simulators") > text.index("- name: Run the tests")
 
     def test_only_a_simulator_that_finished_starting_is_saved_after_a_shutdown_of_all(self) -> None:
@@ -2350,12 +2351,32 @@ class TestWorkflowLimits:
         assert text.index("- name: Switch off the runner's") < text.index("- name: Show what holds the memory")
         assert self.limits("Show what holds the memory") == (1, 1)
 
-    def test_the_job_outlasts_its_steps(self) -> None:
+    def test_each_job_outlasts_its_steps_and_together_they_stay_inside_120_minutes(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")
-        job   = re.search(r"^    timeout-minutes: (\d+)", text, re.MULTILINE)
-        steps = sum(max(map(int, re.findall(r"\d+", minutes)))
-                    for minutes in re.findall(r"^        timeout-minutes: (.+)", text, re.MULTILINE))
-        assert job and int(job.group(1)) > steps
+        jobs  = {"build": text[text.index("\n  build:\n"):text.index("\n  test:\n")], "test": text[text.index("\n  test:\n"):]}
+        total = 0
+        for name, body in jobs.items():
+            job   = re.search(r"^    timeout-minutes: (\d+)", body, re.MULTILINE)
+            steps = sum(max(map(int, re.findall(r"\d+", minutes)))
+                        for minutes in re.findall(r"^        timeout-minutes: (.+)", body, re.MULTILINE))
+            assert job and int(job.group(1)) > steps, name
+            total += int(job.group(1))
+        assert total <= 120
+
+    def test_the_tests_run_in_a_second_job_from_the_build_that_job_hands_over(self) -> None:
+        text  = self.WORKFLOW.read_text(encoding="utf-8")
+        build = text[text.index("\n  build:\n"):text.index("\n  test:\n")]
+        tests = text[text.index("\n  test:\n"):]
+        assert "needs: build" in tests and "needs:" not in build
+        assert "- name: Build the app and the tests" in build and "- name: Run the tests" in tests
+        assert "- name: Build the app and the tests" not in tests and "- name: Run the tests" not in build
+        assert "xcrun simctl boot" not in build and "--step boot" not in build, "no simulator is started in the build job"
+        assert "--step trim-" not in build, "nothing is deleted before the build"
+        assert "name: build-for-tests" in build and "name: build-for-tests" in tests
+        assert build.index("tar -czf") < build.index("actions/upload-artifact"), "an artifact keeps no permissions"
+        assert tests.index("--step project") < tests.index("tar -xzf"), "the generated project must not wipe the build's resolved file"
+        assert "- name: Save the simulators" in tests and "- name: Save the simulators" not in build
+        assert "- name: Save the build" in build and "- name: Save the build" not in tests
 
 
 class TestLimit:

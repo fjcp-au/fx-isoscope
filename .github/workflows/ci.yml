@@ -36,9 +36,9 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  test:
+  build:
     runs-on: xcode-27
-    timeout-minutes: 114
+    timeout-minutes: 49
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
       # so the steps' output shows as it is written, not when a buffer fills
@@ -120,6 +120,164 @@ jobs:
         continue-on-error: true
         run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step machine
 
+      # on macos-26 the first simctl call alone can take minutes while the runtimes mount (runner-images #15247)
+      - name: First simulator call
+        timeout-minutes: 5
+        run: time xcrun simctl list -j devices > /dev/null
+
+      # each part below is its own step with its own limit, so a hang shows where it is;
+      # all of them run xcode-test.py, which holds the only test path
+      - name: Generate the project
+        timeout-minutes: 2
+        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step project
+
+      # 011909: the one real build, in its own job so that its memory is gone before the simulator starts: no simulator
+      # is booted, and none deleted, before it:
+      # the asset catalog compiler (actool) needs CoreSimulator and an iOS runtime, and a boot's processes starved
+      # the 3-CPU runner (load 485, run 52228685203). It builds for the generic simulator destination, so the tests
+      # below run from its build with `test-without-building`
+      - name: Build the app and the tests
+        timeout-minutes: ${{ inputs.filter != '' && 16 || 30 }}
+        env:
+          SUITE: ${{ inputs.suite }}
+          FILTER: ${{ inputs.filter }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          post() {
+            last=$(tail -n 1 build/xcode-test.log 2>/dev/null | tr -cd '[:print:]' | tr -d '"\\' | cut -c1-50)
+            load=$(sysctl -n vm.loadavg | awk '{print $2}')
+            free=$(vm_stat | awk '/Pages free/ {printf "%d", $3 * 16384 / 1048576}')
+            comp=$(vm_stat | awk '/occupied by compressor/ {printf "%d", $5 * 16384 / 1048576}')
+            swap=$(sysctl -n vm.swapusage | awk '{print $6}')
+            curl -s --max-time 10 -X POST -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+              -d "{\"state\":\"$1\",\"context\":\"heartbeat-build\",\"description\":\"load $load free ${free}MB comp ${comp}MB swap $swap: $last\"}" > /dev/null || true
+          }
+          heartbeat() {
+            while sleep 30; do post pending; done
+          }
+          heartbeat &
+          beat=$!
+          # the last status carries the step's result; a runner that dies leaves its last pending one
+          trap 'code=$?; kill $beat; if [ $code -eq 0 ]; then post success; else post failure; fi' EXIT
+          if [ -n "$FILTER" ]; then
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 15 --step generic-build --action build-for-testing --only "$FILTER"
+          else
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step generic-build --action build-for-testing --suite "$SUITE"
+          fi
+
+      # the tests run on another runner: the products, the packages and the resolved versions go in one tar, since an
+      # artifact keeps no permissions or links, and an app needs both
+      - name: Pack the build for the tests
+        timeout-minutes: 2
+        run: |
+          paths=""
+          for found in build/DerivedData/Build/Products build/DerivedData/SourcePackages FXIsoscope.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved; do
+            if [ -e "$found" ]; then paths="$paths $found"; fi
+          done
+          tar -czf build/build.tar.gz $paths
+          ls -l build/build.tar.gz
+
+      - name: Hand the build to the tests
+        timeout-minutes: 2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-for-tests
+          path: fx-isoscope/build/build.tar.gz
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+      # a save that fails must not fail the job
+      - name: Save the build
+        timeout-minutes: 2
+        if: always() && steps.derived.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fx-isoscope/build/DerivedData
+          key: derived-data-${{ runner.os }}-${{ hashFiles('fx-isoscope/project.yml') }}-${{ github.sha }}
+
+      - name: Keep the log and results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xcode-test-${{ inputs.suite }}-build
+          path: |
+            fx-isoscope/build/xcode-test.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+  test:
+    needs: build
+    runs-on: xcode-27
+    timeout-minutes: 70
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+      # so the steps' output shows as it is written, not when a buffer fills
+      PYTHONUNBUFFERED: "1"
+      XCODEGEN_VERSION: 2.49.1
+      XCODEGEN_SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+    defaults:
+      run:
+        working-directory: fx-isoscope
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: fx-isoscope
+          fetch-depth: 0
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: fjcp-au/fx-scopekit
+          path: fx-scopekit
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Install XcodeGen (pinned, checked)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" \
+            "https://github.com/yonaskolb/XcodeGen/releases/download/${XCODEGEN_VERSION}/xcodegen.zip"
+          echo "${XCODEGEN_SHA256}  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-dist"
+          echo "$RUNNER_TEMP/xcodegen-dist/xcodegen/bin" >> "$GITHUB_PATH"
+
+      # 011909: Spotlight indexes every file the build writes, on 3 CPUs and 7 GB that is load the tests cannot spare;
+      # a failure here changes nothing the run needs
+      - name: Stop Spotlight indexing
+        timeout-minutes: 1
+        continue-on-error: true
+        run: sudo -n mdutil -a -i off
+
+      # 011909: Bitwarden's runner tune-up (the services it switches off), each allowed to fail; and Xcode's build system
+      # ignoring a changed file system device or inode number
+      - name: Switch off the runner's background services
+        timeout-minutes: 1
+        continue-on-error: true
+        run: |
+          sudo -n mdutil -a -d || true
+          for service in spotlightknowledged metadata.mds metadata.mds.index metadata.mds.scan; do
+            sudo -n launchctl disable system/com.apple.$service || true
+            sudo -n launchctl bootout system/com.apple.$service || true
+          done
+          sudo -n launchctl bootout system/com.apple.metadata.mdwrite || true
+          for service in ecosystemanalyticsd; do
+            sudo -n launchctl disable system/com.apple.$service || true
+            sudo -n launchctl bootout system/com.apple.$service || true
+          done
+          sudo -n pkill -SIGKILL spotlightknowledged || true
+          sudo -n pkill -SIGKILL -f "Metadata.framework/Versions/A/Support/mds" || true
+          sudo -n pkill -SIGKILL ecosystemd || true
+          defaults write com.apple.dt.XCBuild IgnoreFileSystemDeviceInodeChanges -bool YES || true
+
+      # 011909: run 52264442493 had 70 to 100 MB free before any simulator: what holds the memory, after the services
+      # above are off (the first look, at the machine's size, is before them)
+      - name: Show what holds the memory
+        timeout-minutes: 1
+        continue-on-error: true
+        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step machine
+
       # 011909: a cache of the simulators' device set after a first start, so a later run skips that start's set-up;
       # restored before any simctl call, since the first call starts CoreSimulator. Saved at the job's end, pass or fail
       - name: Key for the simulator cache
@@ -141,24 +299,20 @@ jobs:
       # each part below is its own step with its own limit, so a hang shows where it is;
       # all of them run xcode-test.py, which holds the only test path
       - name: Generate the project
-        timeout-minutes: 5
+        timeout-minutes: 2
         run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step project
 
-      # 011909: the one real build, before any simulator device or runtime is deleted and before the boot:
-      # the asset catalog compiler (actool) needs CoreSimulator and an iOS runtime, and a boot's processes starved
-      # the 3-CPU runner (load 485, run 52228685203). It builds for the generic simulator destination, so the tests
-      # below run from its build with `test-without-building`
-      - name: Build the app and the tests
-        timeout-minutes: ${{ inputs.filter != '' && 16 || 30 }}
-        env:
-          SUITE: ${{ inputs.suite }}
-          FILTER: ${{ inputs.filter }}
-        run: |
-          if [ -n "$FILTER" ]; then
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 15 --step generic-build --action build-for-testing --only "$FILTER"
-          else
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step generic-build --action build-for-testing --suite "$SUITE"
-          fi
+      # after the project is generated (which makes its own Package.resolved), then the build's files go over it
+      - name: Get the build
+        timeout-minutes: 2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-for-tests
+          path: fx-isoscope/build
+
+      - name: Unpack the build
+        timeout-minutes: 1
+        run: tar -xzf build/build.tar.gz
 
       # 011909: run 52258386690 starved before its first test (load 276 to 441, 65 MB free, the CoreSimulator volume
       # process on top): CoreSimulator walks every runtime's tree (runner-images #15247). So drop the devices and
@@ -266,17 +420,6 @@ jobs:
         with:
           path: ~/Library/Developer/CoreSimulator/Devices
           key: ${{ steps.simkey.outputs.key }}
-
-      # after the tests, never before: a save loads the starved runner, and the tests have only 5 min to start.
-      # The build stays on disk when they fail. A save that fails must not fail the job
-      - name: Save the build
-        timeout-minutes: 2
-        if: always() && steps.derived.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: fx-isoscope/build/DerivedData
-          key: derived-data-${{ runner.os }}-${{ hashFiles('fx-isoscope/project.yml') }}-${{ github.sha }}
 
       - name: Keep the log and results
         if: always()

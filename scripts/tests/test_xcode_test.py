@@ -1346,63 +1346,143 @@ class TestPosterBoard:
         script.quiet_services("iPhone 18 Pro", time.perf_counter() + 5.5)
         assert timeouts and max(timeouts) <= 5
 
+    RT = "com.apple.CoreSimulator.SimRuntime."
+    PHONE = "iPhone 18 Pro"
+    PAD = "iPad Air 11-inch (M4)"
+
+    def trim_world(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, devices: dict[str, list[dict[str, str]]],
+                   runtimes: dict[str, dict[str, str]], fails: set[str] = frozenset()) -> tuple[list[tuple[str, ...]], list[int]]:
+        """
+        A fake simctl_checked answering the two listings, and recording each delete (and every call's limit).
+        """
+        deleted: list[tuple[str, ...]] = []
+        limits: list[int] = []
+
+        def checked(*args: str, timeout: int) -> tuple[int, str]:
+            limits.append(timeout)
+            if args[:2] == ("list", "devices"):
+                return 0, json.dumps({"devices": devices})
+            if args[:2] == ("runtime", "list"):
+                return 0, json.dumps(runtimes)
+            deleted.append(args)
+            return (1, "busy") if args[-1] in fails else (0, "")
+
+        monkeypatch.setattr(script, "simctl_checked", checked)
+        return deleted, limits
+
+    def two_runtimes(self) -> dict[str, list[dict[str, str]]]:
+        return {
+            f"{self.RT}iOS-26-4": [{"udid": "OLD", "name": self.PHONE}],
+            f"{self.RT}iOS-27-0": [{"udid": "PHONE", "name": self.PHONE}, {"udid": "PAD", "name": self.PAD},
+                                   {"udid": "MAX", "name": "iPhone 18 Pro Max"}],
+            f"{self.RT}tvOS-27-0": [{"udid": "TV", "name": "Apple TV"}]}
+
     def test_only_the_suites_two_devices_on_the_latest_ios_are_kept(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                                                     capsys: pytest.CaptureFixture[str]) -> None:
-        rt = "com.apple.CoreSimulator.SimRuntime."
-        listing = {"devices": {
-            f"{rt}iOS-26-4": [{"udid": "OLD", "name": "iPhone 18 Pro"}],
-            f"{rt}iOS-27-0": [{"udid": "PHONE", "name": "iPhone 18 Pro"}, {"udid": "PAD", "name": "iPad Air 11-inch (M4)"},
-                              {"udid": "MAX", "name": "iPhone 18 Pro Max"}],
-            f"{rt}tvOS-27-0": [{"udid": "TV", "name": "Apple TV"}]}}
-        deleted: list[str] = []
-        monkeypatch.setattr(script, "simctl", lambda *args: json.dumps(listing))
-        monkeypatch.setattr(script, "simctl_checked", lambda *args, timeout: (deleted.append(args[1]) or (0, "")))
+        deleted, _ = self.trim_world(script, monkeypatch, self.two_runtimes(), {})
         assert script.trim_devices() == 0
-        assert sorted(deleted) == ["MAX", "OLD", "TV"]
+        assert sorted(args[1] for args in deleted) == ["MAX", "OLD", "TV"]
         assert "deleted 3 of 3" in capsys.readouterr().out
+
+    def test_a_newer_runtime_with_none_of_our_devices_is_never_the_one_kept(self, script: ModuleType,
+                                                                            monkeypatch: pytest.MonkeyPatch) -> None:
+        devices = self.two_runtimes() | {f"{self.RT}iOS-28-0": [{"udid": "OTHER", "name": "iPhone 17"}]}
+        assert script.kept_runtime(devices) == f"{self.RT}iOS-27-0"
+        runtimes = {key: {"platformIdentifier": script.IOS_PLATFORM, "runtimeIdentifier": f"{self.RT}iOS-{key}"}
+                    for key in ("28-0", "27-0")}
+        deleted, _ = self.trim_world(script, monkeypatch, devices, runtimes)
+        script.trim_runtimes()
+        assert deleted == [("runtime", "delete", "28-0")], "the newer, empty one goes; ours stays"
+        deleted.clear()
+        script.trim_devices()
+        assert "OTHER" in [args[1] for args in deleted] and "PHONE" not in [args[1] for args in deleted]
+
+    def test_with_none_of_our_devices_on_any_runtime_nothing_is_deleted(self, script: ModuleType,
+                                                                        monkeypatch: pytest.MonkeyPatch,
+                                                                        capsys: pytest.CaptureFixture[str]) -> None:
+        devices = {f"{self.RT}iOS-27-0": [{"udid": "A", "name": "iPhone 17"}]}
+        runtimes = {"N": {"platformIdentifier": script.IOS_PLATFORM, "runtimeIdentifier": f"{self.RT}iOS-27-0"},
+                    "T": {"platformIdentifier": "tv", "runtimeIdentifier": f"{self.RT}tvOS-27-0"}}
+        deleted, _ = self.trim_world(script, monkeypatch, devices, runtimes)
+        assert script.trim_devices() == 0 and script.trim_runtimes() == 0
+        assert deleted == []
+        assert capsys.readouterr().out.count("deleted") == 2, "each step says it deleted nothing"
 
     def test_a_device_that_will_not_delete_is_said_and_the_step_goes_on(self, script: ModuleType,
                                                                        monkeypatch: pytest.MonkeyPatch,
                                                                        capsys: pytest.CaptureFixture[str]) -> None:
-        listing = {"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-0": [
-            {"udid": "A", "name": "iPhone 17"}, {"udid": "B", "name": "iPhone 16"}]}}
-        monkeypatch.setattr(script, "simctl", lambda *args: json.dumps(listing))
-        monkeypatch.setattr(script, "simctl_checked", lambda *args, timeout: (1, "busy") if args[1] == "A" else (0, ""))
+        devices = {f"{self.RT}iOS-27-0": [{"udid": "K", "name": self.PHONE}, {"udid": "A", "name": "iPhone 17"},
+                                          {"udid": "B", "name": "iPhone 16"}]}
+        self.trim_world(script, monkeypatch, devices, {}, fails={"A"})
         assert script.trim_devices() == 0
         out = capsys.readouterr().out
         assert "not deleted: iPhone 17" in out and "deleted 1 of 2" in out
 
     def test_deletes_stop_when_the_budget_is_spent(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                                    capsys: pytest.CaptureFixture[str]) -> None:
-        listing = {"devices": {"com.apple.CoreSimulator.SimRuntime.iOS-27-0": [{"udid": "A", "name": "iPhone 17"}]}}
-        monkeypatch.setattr(script, "TRIM_BUDGET", -1.0)
-        monkeypatch.setattr(script, "simctl", lambda *args: json.dumps(listing))
-        monkeypatch.setattr(script, "simctl_checked", lambda *args, **kwargs: pytest.fail("no time, no call"))
-        script.trim_devices()
-        assert "no time left" in capsys.readouterr().out
+        devices = {f"{self.RT}iOS-27-0": [{"udid": "K", "name": self.PHONE}, {"udid": "A", "name": "iPhone 17"}]}
+        deleted, _ = self.trim_world(script, monkeypatch, devices, {})
+        monkeypatch.setattr(script, "TRIM_DEVICES_BUDGET", 0.0)
+        assert script.trim_devices() == 0
+        assert deleted == []
 
-    def test_every_runtime_but_the_latest_ios_is_deleted_with_sudo_when_plain_fails(self, script: ModuleType,
-                                                                                    monkeypatch: pytest.MonkeyPatch,
-                                                                                    capsys: pytest.CaptureFixture[str]) -> None:
-        platform = "com.apple.platform.iphonesimulator"
-        rt = "com.apple.CoreSimulator.SimRuntime."
-        runtimes = {"N": {"platformIdentifier": platform, "runtimeIdentifier": f"{rt}iOS-27-0"},
-                    "O": {"platformIdentifier": platform, "runtimeIdentifier": f"{rt}iOS-26-4"},
-                    "T": {"platformIdentifier": "com.apple.platform.appletvsimulator", "runtimeIdentifier": f"{rt}tvOS-27-0"}}
-        plain: list[str] = []
+    def test_no_call_outlasts_what_is_left_of_a_trim_steps_budget(self, script: ModuleType,
+                                                                  monkeypatch: pytest.MonkeyPatch) -> None:
+        for budget in ("TRIM_DEVICES_BUDGET", "TRIM_RUNTIMES_BUDGET"):
+            monkeypatch.setattr(script, budget, 5.5)
+        runtimes = {"N": {"platformIdentifier": script.IOS_PLATFORM, "runtimeIdentifier": f"{self.RT}iOS-27-0"},
+                    "O": {"platformIdentifier": script.IOS_PLATFORM, "runtimeIdentifier": f"{self.RT}iOS-26-4"}}
+        _, limits = self.trim_world(script, monkeypatch, self.two_runtimes(), runtimes, fails={"O"})
+        rooted: list[float] = []
+        monkeypatch.setattr(script, "sudo_simctl", lambda *args, timeout: (rooted.append(timeout) or (1, "no")))
+        script.trim_devices()
+        script.trim_runtimes()
+        assert limits and max(limits) <= 5 and rooted and max(rooted) <= 5
+
+    def test_the_trim_budgets_are_under_their_steps_limits(self, script: ModuleType) -> None:
+        assert script.TRIM_DEVICES_BUDGET <= 2 * 60 - 20 and script.TRIM_RUNTIMES_BUDGET <= 3 * 60 - 20
+
+    def test_every_runtime_but_ours_is_deleted_with_sudo_when_plain_fails(self, script: ModuleType,
+                                                                          monkeypatch: pytest.MonkeyPatch,
+                                                                          capsys: pytest.CaptureFixture[str]) -> None:
+        runtimes = {"N": {"platformIdentifier": script.IOS_PLATFORM, "runtimeIdentifier": f"{self.RT}iOS-27-0"},
+                    "O": {"platformIdentifier": script.IOS_PLATFORM, "runtimeIdentifier": f"{self.RT}iOS-26-4"},
+                    "T": {"platformIdentifier": "com.apple.platform.appletvsimulator", "runtimeIdentifier": f"{self.RT}tvOS-27-0"}}
+        deleted, _ = self.trim_world(script, monkeypatch, self.two_runtimes(), runtimes, fails={"O", "T"})
         rooted: list[str] = []
-        monkeypatch.setattr(script, "simctl", lambda *args: json.dumps(runtimes))
-        monkeypatch.setattr(script, "simctl_checked", lambda *args, timeout: (plain.append(args[2]) or (1, "denied")))
-        monkeypatch.setattr(script, "sudo_simctl", lambda *args: (rooted.append(args[2]) or (0 if args[2] == "O" else 1, "no")))
+        monkeypatch.setattr(script, "sudo_simctl", lambda *args, timeout: (rooted.append(args[2]) or (0 if args[2] == "O" else 1, "no")))
         assert script.trim_runtimes() == 0
-        assert sorted(plain) == ["O", "T"] and sorted(rooted) == ["O", "T"]
+        assert sorted(args[2] for args in deleted) == ["O", "T"] and sorted(rooted) == ["O", "T"]
         out = capsys.readouterr().out
         assert "deleted 1 of 2" in out and "not deleted: " in out
 
     def test_a_listing_that_will_not_parse_deletes_nothing(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.setattr(script, "simctl", lambda *args: "not json")
-        monkeypatch.setattr(script, "simctl_checked", lambda *args, **kwargs: pytest.fail("nothing known, nothing deleted"))
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, timeout: (0, "not json") if args[0] in ("list", "runtime")
+                            else pytest.fail("nothing known, nothing deleted"))
         assert script.trim_devices() == 0 and script.trim_runtimes() == 0
+
+    def test_the_simulators_labels_that_the_tests_do_not_need_are_found(self, script: ModuleType) -> None:
+        listing = "\n".join(["PID\tStatus\tLabel", "-\t0\tcom.apple.maild", "412\t0\tcom.apple.chronod",
+                             "-\t0\tcom.apple.SpringBoard", "-\t0\tcom.apple.HealthMentalHealthWidgetExtension",
+                             "-\t0\tcom.apple.Spotlight", "-\t0\tcom.apple.backboardd", "-\t0\tcom.apple.dasd",
+                             "-\t0\tUIKitApplication:com.apple.Health[1]", "-\t0\tau.fjcp.fx-isoscope.health"])
+        assert script.quiet_labels(listing) == ["com.apple.HealthMentalHealthWidgetExtension", "com.apple.Spotlight",
+                                                "com.apple.chronod", "com.apple.maild"]
+
+    def test_the_listed_services_are_removed_with_one_call_each(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                                capsys: pytest.CaptureFixture[str]) -> None:
+        calls: list[tuple[str, ...]] = []
+
+        def checked(*args: str, timeout: int) -> tuple[int, str]:
+            calls.append(args)
+            return (0, "-\t0\tcom.apple.maild\n-\t0\tcom.apple.chronod\n") if args[3] == "list" else (1, "no")
+
+        monkeypatch.setattr(script, "first_device", lambda destination: "U1")
+        monkeypatch.setattr(script, "simctl_checked", checked)
+        script.quiet_services("iPhone 18 Pro", time.perf_counter() + 1000)
+        assert ("spawn", "U1", "launchctl", "remove", "com.apple.maild") in calls
+        assert ("spawn", "U1", "launchctl", "remove", "com.apple.chronod") in calls
+        assert "com.apple.maild" in capsys.readouterr().out, "the log names what was removed"
 
     def test_the_trim_steps_run_from_the_runner_flags(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv("GITHUB_ACTIONS", "true")
@@ -2113,7 +2193,7 @@ class TestWorkflowLimits:
                                                "- name: First simulator call", "- name: Show the runner's setup")]
         assert order == sorted(order)
         assert "time xcrun simctl list -j devices > /dev/null" in text
-        assert self.limits("First simulator call") == (3, 3)
+        assert self.limits("First simulator call") == (5, 5)
 
     def test_unused_simulators_and_runtimes_go_before_the_build_each_in_its_own_timed_step(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")

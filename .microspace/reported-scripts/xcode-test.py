@@ -58,7 +58,7 @@ import time
 from collections.abc import Callable
 from dataclasses     import dataclass, field
 from pathlib         import Path
-from typing      import Iterator, Self
+from typing      import Any, Iterator, Self
 
 from _github import GitHubRun, REFUSED_EXIT
 
@@ -166,7 +166,9 @@ TRIM_KEEP_DEVICES: tuple[str, ...]   = (DEFAULT_DEVICE, IPAD_RUNNER_DEVICE)
 IOS_PLATFORM:    str                 = "com.apple.platform.iphonesimulator"
 # each delete's limit, and the step's budget for starting more
 TRIM_CALL_TIMEOUT: int               = 60
-TRIM_BUDGET:     Seconds             = 100.0
+# each trim step's budget, under its own step limit (2 and 3 min) so no delete is cut off partway
+TRIM_DEVICES_BUDGET:  Seconds        = 100.0
+TRIM_RUNTIMES_BUDGET: Seconds        = 150.0
 # the runner's hang hunt (011909): a sample of the machine's load every SAMPLE_EVERY, and after SILENCE_SAMPLE_AFTER of no
 # xcodebuild output one `sample` of its stack for SAMPLE_SECONDS; the generic build has no simulator to boot
 SAMPLE_EVERY:        Seconds         = 30.0
@@ -195,6 +197,16 @@ QUIET_SERVICES:  tuple[str, ...]     = ("com.apple.amsengagementd", "com.apple.p
                                         "com.apple.amsondevicestoraged", "com.apple.passd",
                                         "com.apple.mediaanalysisd", "com.apple.photoanalysisd")
 QUIET_TIMEOUT:   int                 = 20
+# the runner's kept log of run 52258386690 (011909) shows about 100 iOS simulator processes of 100 to 380 MB each: the
+# calendar, health, fitness, mail, widget, Siri, Screen Time, maps and location services, and the simulator's Spotlight.
+# The unit tests host the app alone, so every launchd job of the simulator whose label holds one of these is removed
+QUIET_PATTERNS:  tuple[str, ...]     = ("maild", "icloudmail", "chronod", "widget", "health", "fitness", "sleep",
+                                        "siriactionsd", "assistantd", "siriinference", "screentime", "routined",
+                                        "calaccessd", "mobilecal", "parsecd", "spotlight", "passbook", "familycircle",
+                                        "backgroundshortcutrunner", "mediaanalysisd", "photoanalysisd", "amsengagementd",
+                                        "promotedcontentd", "amsondevicestoraged", "maps", "reminders", "mirrored")
+# a label with one of these is never removed: the springboard and the test host need them
+QUIET_KEEP:      tuple[str, ...]     = ("springboard", "backboard", "testmanager", "xctest", "au.fjcp", "runningboard")
 LOAD_LINES:      int                 = 25
 # the runner has 3 CPUs and 7 GB: its first diagnostic run (011909) showed a load of 77 and no memory left, so xcodebuild
 # runs fewer jobs at once, and the build with no simulator makes arm64 only (a generic destination builds every arch)
@@ -1061,14 +1073,32 @@ def quiet_services(destination: str, deadline: float) -> None:
     """
     if (udid := first_device(destination)) is None:
         return
-    calls = [(verb, label) for label in QUIET_SERVICES for verb in ("disable", "bootout")]
+    if (left := int(deadline - time.perf_counter())) < 1:
+        print("phase: no time left, the service calls skipped", flush=True)
+        return
+    code, listing = simctl_checked("spawn", udid, "launchctl", "list", timeout=min(QUIET_TIMEOUT, left))
+    found = quiet_labels(listing) if code == 0 else []
+    print(f"phase: {len(found)} of the simulator's services match; listing: {'ok' if code == 0 else 'failed'}", flush=True)
+    calls = [("remove", label) for label in found] + \
+            [(verb, f"system/{label}") for label in QUIET_SERVICES for verb in ("disable", "bootout")]
     for done, (verb, label) in enumerate(calls):
         left = int(deadline - time.perf_counter())
         if left < 1:
             print(f"phase: no time left, {len(calls) - done} of {len(calls)} service calls skipped", flush=True)
             return
-        simctl_checked("spawn", udid, "launchctl", verb, f"system/{label}", timeout=min(QUIET_TIMEOUT, left))
-    print(f"phase: switched off {len(QUIET_SERVICES)} simulator services the tests do not use", flush=True)
+        simctl_checked("spawn", udid, "launchctl", verb, label, timeout=min(QUIET_TIMEOUT, left))
+    print(f"phase: switched off {len(found) + len(QUIET_SERVICES)} simulator services the tests do not use: "
+          f"{' '.join(found)}", flush=True)
+
+
+def quiet_labels(listing: str) -> list[str]:
+    """
+    The labels in a `launchctl list` whose names hold a QUIET_PATTERNS word and no QUIET_KEEP word, apple's own only.
+    """
+    labels = (line.split()[-1] for line in listing.splitlines() if len(line.split()) == 3)
+    return sorted({label for label in labels if label.startswith("com.apple.")
+                   and any(word in label.lower() for word in QUIET_PATTERNS)
+                   and not any(word in label.lower() for word in QUIET_KEEP)})
 
 
 def start_boot(destination: str) -> int:
@@ -1093,28 +1123,53 @@ def ios_version(runtime: str) -> tuple[int, ...] | None:
     return tuple(int(part) for part in found.group(1).split("-")) if found else None
 
 
+def kept_runtime(devices: dict[str, list[dict[str, str]]]) -> str | None:
+    """
+    The runtime both trim steps keep: the latest iOS one that holds one of TRIM_KEEP_DEVICES, so the devices kept and the
+    runtime kept are never apart. None when no runtime holds one, and then neither step deletes anything.
+    """
+    versions = {runtime: version for runtime, found in devices.items() if (version := ios_version(runtime))
+                and any(device.get("name") in TRIM_KEEP_DEVICES for device in found)}
+    return max(versions, key=versions.__getitem__, default=None)
+
+
+def trim_listing(*args: str, started: Seconds, budget: Seconds) -> dict[str, Any] | None:
+    """
+    A simctl listing as JSON, with the call's limit cut to what is left of the step's budget; None when it gives none.
+    """
+    left = int(budget - (time.perf_counter() - started))
+    if left < 1:
+        return None
+    code, out = simctl_checked(*args, timeout=min(TRIM_CALL_TIMEOUT, left))
+    try:
+        return json.loads(out) if code == 0 else None
+    except json.JSONDecodeError:
+        return None
+
+
 def trim_devices() -> int:
     """
-    Delete every simulator device but the suites' two (TRIM_KEEP_DEVICES) on the latest iOS runtime: on the runner image
-    CoreSimulator walks each device's runtime tree, and the load of that walk starved the tests (011909, runner-images
-    #15247). Each delete has its own limit and the step its own budget; a failure is said, never fatal.
+    Delete every simulator device but the suites' two (TRIM_KEEP_DEVICES) on the runtime kept_runtime names: on the
+    runner image CoreSimulator walks each device's runtime tree, and the load of that walk starved the tests (011909).
+    Every call is limited to what is left of the step's budget, which is under the step's own limit; a failure is said,
+    never fatal.
     """
     started = time.perf_counter()
-    try:
-        listing = json.loads(simctl("list", "devices", "available", "--json") or "{}").get("devices", {})
-    except json.JSONDecodeError:
-        listing = {}
-    versions = {runtime: version for runtime in listing if (version := ios_version(runtime))}
-    latest = max(versions, key=versions.__getitem__, default=None)
+    listing = (trim_listing("list", "devices", "available", "--json", started=started, budget=TRIM_DEVICES_BUDGET) or {}).get("devices", {})
+    keep = kept_runtime(listing)
+    if keep is None:
+        print(f"phase: no runtime holds {' or '.join(TRIM_KEEP_DEVICES)}; no simulator device deleted", flush=True)
+        return 0
     doomed = [(device["udid"], device["name"], runtime) for runtime, devices in listing.items() for device in devices
-              if not (runtime == latest and device["name"] in TRIM_KEEP_DEVICES)]
-    print(f"phase: {len(doomed)} simulator devices to delete; keeping {', '.join(TRIM_KEEP_DEVICES)} on {latest}", flush=True)
+              if not (runtime == keep and device["name"] in TRIM_KEEP_DEVICES)]
+    print(f"phase: {len(doomed)} simulator devices to delete; keeping {', '.join(TRIM_KEEP_DEVICES)} on {keep}", flush=True)
     deleted = 0
     for udid, name, runtime in doomed:
-        if time.perf_counter() - started > TRIM_BUDGET:
+        left = int(TRIM_DEVICES_BUDGET - (time.perf_counter() - started))
+        if left < 1:
             print("phase: no time left for the other deletes", flush=True)
             break
-        code, out = simctl_checked("delete", udid, timeout=TRIM_CALL_TIMEOUT)
+        code, out = simctl_checked("delete", udid, timeout=min(TRIM_CALL_TIMEOUT, left))
         deleted += code == 0
         if code != 0:
             print(f"not deleted: {name} ({runtime}): {' '.join(out.split())[:120]}", flush=True)
@@ -1124,28 +1179,28 @@ def trim_devices() -> int:
 
 def trim_runtimes() -> int:
     """
-    Delete every simulator runtime but the latest iOS one: the tvOS, watchOS and visionOS runtimes and the older iOS ones
-    are not used and add to the walk (011909). Tried plainly, then with `sudo -n`; a failure is said, never fatal.
+    Delete every simulator runtime but the one kept_runtime names: the tvOS, watchOS and visionOS runtimes and the other
+    iOS ones are not used and add to the walk (011909). Tried plainly, then with `sudo -n`; every call is limited to what
+    is left of the step's budget; a failure is said, never fatal.
     """
     started = time.perf_counter()
-    try:
-        runtimes = json.loads(simctl("runtime", "list", "-j") or "{}")
-    except json.JSONDecodeError:
-        runtimes = {}
-    ios = {key: version for key, found in runtimes.items()
-           if found.get("platformIdentifier") == IOS_PLATFORM
-           and (version := ios_version(found.get("runtimeIdentifier", "")))}
-    latest = max(ios, key=ios.__getitem__, default=None)
-    doomed = [(key, found.get("runtimeIdentifier", "?")) for key, found in runtimes.items() if key != latest]
-    print(f"phase: {len(doomed)} simulator runtimes to delete; keeping {latest and runtimes[latest].get('runtimeIdentifier')}", flush=True)
+    devices = (trim_listing("list", "devices", "available", "--json", started=started, budget=TRIM_RUNTIMES_BUDGET) or {}).get("devices", {})
+    keep = kept_runtime(devices)
+    runtimes = trim_listing("runtime", "list", "-j", started=started, budget=TRIM_RUNTIMES_BUDGET) or {}
+    if keep is None or not any(found.get("runtimeIdentifier") == keep for found in runtimes.values()):
+        print(f"phase: no installed runtime is the one holding {' or '.join(TRIM_KEEP_DEVICES)}; no simulator runtime deleted", flush=True)
+        return 0
+    doomed = [(key, found.get("runtimeIdentifier", "?")) for key, found in runtimes.items() if found.get("runtimeIdentifier") != keep]
+    print(f"phase: {len(doomed)} simulator runtimes to delete; keeping {keep}", flush=True)
     deleted = 0
     for key, name in doomed:
-        if time.perf_counter() - started > TRIM_BUDGET:
+        left = int(TRIM_RUNTIMES_BUDGET - (time.perf_counter() - started))
+        if left < 1:
             print("phase: no time left for the other deletes", flush=True)
             break
-        code, out = simctl_checked("runtime", "delete", key, timeout=TRIM_CALL_TIMEOUT)
-        if code != 0:
-            code, out = sudo_simctl("runtime", "delete", key)
+        code, out = simctl_checked("runtime", "delete", key, timeout=min(TRIM_CALL_TIMEOUT, left))
+        if code != 0 and (left := int(TRIM_RUNTIMES_BUDGET - (time.perf_counter() - started))) >= 1:
+            code, out = sudo_simctl("runtime", "delete", key, timeout=min(TRIM_CALL_TIMEOUT, left))
         deleted += code == 0
         if code != 0:
             print(f"not deleted: {name}: {' '.join(out.split())[:120]}", flush=True)
@@ -1153,13 +1208,13 @@ def trim_runtimes() -> int:
     return 0
 
 
-def sudo_simctl(*args: str) -> tuple[int, str]:
+def sudo_simctl(*args: str, timeout: Seconds = TRIM_CALL_TIMEOUT) -> tuple[int, str]:
     """
     simctl as root, without a password prompt; the runner allows it, anywhere else it fails and says so.
     """
     try:
         proc = subprocess.run(["sudo", "-n", "xcrun", "simctl", *args], capture_output=True, text=True, errors="replace",
-                              timeout=TRIM_CALL_TIMEOUT)
+                              timeout=timeout)
     except (subprocess.TimeoutExpired, OSError) as error:
         return TIMED_OUT_CODE, str(error)
     return proc.returncode, proc.stdout + proc.stderr

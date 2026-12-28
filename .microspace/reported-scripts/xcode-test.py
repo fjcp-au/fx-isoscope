@@ -226,6 +226,7 @@ POSTERBOARD:     str                 = "com.apple.PosterBoard"
 # written by the wait step when the boot has finished, so each load sample says how long after the boot it is
 BOOTED_AT_FILE:  str                 = "build/booted-at"
 # the run's root, which the samples read BOOTED_AT_FILE under: set by the run, so the sample and the wait step agree
+PROJECTLESS_STEPS: tuple[str, ...]   = ("machine", "trim-devices", "trim-runtimes", "boot", "simulator")
 SAMPLE_ROOT:     Path                = Path()
 NO_XCTESTRUN_CODE: int               = 74
 LOAD_LINES:      int                 = 25
@@ -322,7 +323,7 @@ def main() -> int:
               f"{RUN_TIMEOUT // 60} min)")
     for signum in STOP_SIGNALS:
         signal.signal(signum, stop)
-    if not run.runner_tests and not (run.root / PROJECT).is_dir() and (code := generate_project(run.root)) != 0:
+    if not run.projectless and not (run.root / PROJECT).is_dir() and (code := generate_project(run.root)) != 0:
         return code
     return run.execute()
 
@@ -625,6 +626,14 @@ class XcodeRun:
         print(f"phase: services took {round(time.perf_counter() - booted_at)} s", flush=True)
         print(f"phase: simulator ready ({self.device}) after {round(time.perf_counter() - started)} s", flush=True)
         return 0
+
+    @property
+    def projectless(self) -> bool:
+        """
+        Whether the step needs no project: the tests job has none (no XcodeGen, no scopekit beside it), so its machine,
+        trim, boot and wait steps and its tests must not generate one (run 52273095057 died at the boot step on that).
+        """
+        return self.runner_tests or (self.runner and self.step in PROJECTLESS_STEPS)
 
     @property
     def runner_tests(self) -> bool:

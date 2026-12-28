@@ -2538,3 +2538,15 @@ class TestBeforeTheBoot:
         assert run.execute_locked() == script.NO_XCTESTRUN_CODE
         assert "the build left no .xctestrun" in capsys.readouterr().out
         assert script.SAMPLE_ROOT == tmp_path
+
+    @pytest.mark.parametrize("step", ["machine", "trim-devices", "trim-runtimes", "boot", "simulator"])
+    def test_the_tests_jobs_steps_generate_no_project(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                      step: str) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        assert script.XcodeRun.from_argv(["--runner", "--step", step]).projectless
+
+    @pytest.mark.parametrize("args", [["--step", "project"], ["--step", "generic-build"], ["--action", "build-for-testing"]])
+    def test_the_builds_steps_still_generate_it(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                args: list[str]) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        assert not script.XcodeRun.from_argv(["--runner", *args]).projectless

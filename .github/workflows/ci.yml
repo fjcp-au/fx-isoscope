@@ -39,6 +39,8 @@ jobs:
     timeout-minutes: 60
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+      # so the steps' output shows as it is written, not when a buffer fills
+      PYTHONUNBUFFERED: "1"
       XCODEGEN_VERSION: 2.49.1
       XCODEGEN_SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
     defaults:
@@ -73,15 +75,53 @@ jobs:
           restore-keys: |
             derived-data-${{ runner.os }}-${{ hashFiles('fx-isoscope/project.yml') }}-
 
-      - name: Run the tests
+      - name: Show the runner's setup
+        timeout-minutes: 2
+        run: |
+          xcodebuild -version
+          xcrun simctl list runtimes
+          xcrun simctl list devices available
+
+      # each part below is its own step with its own limit, so a hang shows where it is;
+      # all of them run xcode-test.py, which holds the only test path
+      - name: Generate the project
+        timeout-minutes: 5
+        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step project
+
+      - name: Boot the simulator
+        timeout-minutes: 10
         env:
           SUITE: ${{ inputs.suite }}
           FILTER: ${{ inputs.filter }}
         run: |
           if [ -n "$FILTER" ]; then
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --only "$FILTER"
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step simulator --only "$FILTER"
           else
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --suite "$SUITE"
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step simulator --suite "$SUITE"
+          fi
+
+      - name: Build for testing
+        timeout-minutes: 25
+        env:
+          SUITE: ${{ inputs.suite }}
+          FILTER: ${{ inputs.filter }}
+        run: |
+          if [ -n "$FILTER" ]; then
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action build-for-testing --only "$FILTER"
+          else
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action build-for-testing --suite "$SUITE"
+          fi
+
+      - name: Run the tests
+        timeout-minutes: 25
+        env:
+          SUITE: ${{ inputs.suite }}
+          FILTER: ${{ inputs.filter }}
+        run: |
+          if [ -n "$FILTER" ]; then
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action test-without-building --only "$FILTER"
+          else
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action test-without-building --suite "$SUITE"
           fi
 
       - name: Keep the log and results

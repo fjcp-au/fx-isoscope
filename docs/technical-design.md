@@ -891,6 +891,13 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
     - a runner run prints each test's result line (`Test Case`, `Test Suite`, `Executed`, `✔`/`✘`) as xcodebuild writes it, so the GitHub log fills while the tests run (135817); the full report still prints at the end
     - a runner run also prints a `phase:` line at each step (xcodebuild started, simulator ready, build failed, or build done and testing started, which the first test suite line marks), and a `still running after N min; last output: ...` heartbeat each `HEARTBEAT_EVERY` (60 s) that xcodebuild prints nothing the log shows, so the log is never silent for long (135817)
     - the run's deadline (`RUN_TIMEOUT`) counts from the script's own start when there is no build queue, so the setup before xcodebuild counts too; a kill for it names the phase it stopped in, and the heartbeat names the current phase
+    - `ci.yml` runs the run as separate workflow steps, each with its own `timeout-minutes` (135817), so a hang shows where it is
+        - the runner's setup listing (Xcode version, runtimes, devices)
+        - `--runner --step project`: generate the project
+        - `--runner --step simulator`: boot the suite's simulator
+        - `--runner --action build-for-testing`, then `--runner --action test-without-building`
+        - each takes the same `--suite` or `--only`, which names the simulator
+        - the job sets `PYTHONUNBUFFERED`
     - the `ipad` suite runs `IPadLayoutUITests` on `iPad Air 11` (`iPad Air 11-inch (M4)` on the runner image) and refuses a `device`
     - `build`, `build-for-testing`, `test-without-building` and `preview` always run on this Mac; `device` and `parallel` stay local
     - GitHub needs the sibling `fx-scopekit` public (the workflow checks it out with no token) and builds with XcodeGen pinned by version and checksum

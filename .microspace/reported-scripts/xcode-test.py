@@ -154,6 +154,8 @@ IPAD_DEVICE:     str                 = "iPad Air 11"
 IPAD_RUNNER_DEVICE: str              = "iPad Air 11-inch (M4)"
 # a GitHub Actions run: the runner is the only build tool, so it skips the build queue; the runs are unsigned
 RUNNER_ENV:      str                 = "GITHUB_ACTIONS"
+# the steps a GitHub run's own workflow steps do one by one (--step), so each shows its own time and output
+RUNNER_STEPS:    tuple[str, ...]     = ("project", "simulator")
 RUNNER_ARGS:     tuple[str, ...]     = ("CODE_SIGNING_ALLOWED=NO", "-skipPackagePluginValidation")
 # the whole UI suite outlives the tool call's 30-minute wait, so these are refused
 WHOLE_SUITES:    tuple[str, ...]     = ("ui", "all")
@@ -217,6 +219,8 @@ def main() -> int:
         return 2
     if run.action == PREVIEW_STOP:
         return stop_preview()
+    if run.step:
+        return run.setup_step()
     if run.item is None and not run.runner:
         print("error: name the backlog item the run is for (`item`: its 6-digit id, a comma-separated list, or "
               "`none`), so the build tool can queue it; nothing was built")
@@ -348,6 +352,8 @@ class XcodeRun:
     priority: Priority | None  = None
     # a GitHub Actions run: no build queue, unsigned
     runner:   bool             = False
+    # a runner's setup step (project, simulator) instead of an xcodebuild run
+    step:     str | None       = None
     # a test run goes to GitHub only when `local` is false; true (the default until the switch to the public repo) is the old path, in a build-queue slot on this Mac
     local:    bool             = False
     # --device or --parallel was given, which only a local run can honour
@@ -378,10 +384,13 @@ class XcodeRun:
         parser.add_argument("--priority", default=None, choices=PRIORITIES)
         parser.add_argument("--worktree", default=None)
         parser.add_argument("--runner",   action="store_true")
+        parser.add_argument("--step",     default=None, choices=RUNNER_STEPS)
         parser.add_argument("--local",    default="true", choices=["true", "false"])
         args = parser.parse_args(argv)
         if args.runner and os.environ.get(RUNNER_ENV) != "true":
             parser.error(f"--runner is for GitHub Actions only ({RUNNER_ENV} is not true): a local run goes through the build queue")
+        if args.step and not args.runner:
+            parser.error("--step is for a GitHub run's own workflow steps: give --runner")
         if args.runner and args.worktree:
             parser.error("--runner builds the checkout it runs in: give no --worktree")
         root = WORKSPACE_ROOT
@@ -397,7 +406,9 @@ class XcodeRun:
         for name, value in (("--only", args.only), ("--device", args.device)):
             if value and not SAFE_NAME.match(value):
                 parser.error(f"{name} must be a plain name, not another flag")
-        if (args.only or args.suite or args.parallel) and args.action not in TESTING:
+        # a runner's build-for-testing takes --suite or --only only to name its simulator
+        if (args.only or args.suite or args.parallel) and args.action not in TESTING and not (
+                args.runner and args.action == "build-for-testing"):
             parser.error("--suite, --only and --parallel apply to the actions that run tests")
         if args.action == PREVIEW and not (args.screen and SCREEN_NAME.match(args.screen)):
             parser.error("--screen is required for preview: an FX_DEMO_SCREEN value, a plain name")
@@ -426,15 +437,16 @@ class XcodeRun:
             return cls(action=args.action, targets=(), device=PREVIEW_DEVICE, screen=args.screen, item=item, priority=args.priority,
                        root=root)
         if args.action not in TESTING:
-            return cls(action=args.action, targets=(), device=device, item=item, priority=args.priority, root=root)
+            return cls(action=args.action, targets=(), device=device, item=item, priority=args.priority, root=root,
+                       runner=args.runner, step=args.step)
         if args.only:
             return cls(action=args.action, targets=(args.only,), device=device, parallel=parallel, item=item, priority=args.priority,
-                       root=root, runner=args.runner, local=local, tuned=tuned)
+                       root=root, runner=args.runner, local=local, tuned=tuned, step=args.step)
         name  = args.suite or DEFAULT_SUITE
         suite = SUITES[name]
         return cls(action=args.action, targets=suite.targets, skips=suite.skips, device=device, parallel=parallel,
                    half=name if suite.half else None, suite=name, item=item, priority=args.priority, root=root,
-                   runner=args.runner, local=local, tuned=tuned)
+                   runner=args.runner, local=local, tuned=tuned, step=args.step)
 
     @property
     def testing(self) -> bool:
@@ -466,6 +478,18 @@ class XcodeRun:
                 *(f"-only-testing:{target}" for target in self.targets),
                 *(f"-skip-testing:{skip}" for skip in self.skips),
                 *(RUNNER_ARGS if self.runner else ())]
+
+    def setup_step(self) -> int:
+        """
+        One setup part of a GitHub run, as its own workflow step: the project, or the simulator booted and ready.
+        """
+        if self.step == "project":
+            print("phase: generating the project", flush=True)
+            return generate_project(self.root)
+        print(f"phase: booting the simulator {self.device}", flush=True)
+        silence_posterboard(self.device)
+        print(f"phase: simulator ready ({self.device})", flush=True)
+        return 0
 
     def execute(self) -> int:
         if self.testing:

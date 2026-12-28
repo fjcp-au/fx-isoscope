@@ -311,6 +311,64 @@ class TestArguments:
         assert run.to_argv()[-2:] == ["CODE_SIGNING_ALLOWED=NO", "-skipPackagePluginValidation"]
         assert "CODE_SIGNING_ALLOWED=NO" not in argv_of(script, "--suite", "unit")
 
+    def test_a_runner_builds_for_testing_on_its_suites_simulator(self, script: ModuleType,
+                                                                 monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        run = script.XcodeRun.from_argv(["--runner", "--action", "build-for-testing", "--suite", "ipad"])
+        argv = run.to_argv()
+        assert argv[1] == "build-for-testing"
+        assert "platform=iOS Simulator,name=iPad Air 11-inch (M4)" in argv
+        assert argv[-2:] == ["CODE_SIGNING_ALLOWED=NO", "-skipPackagePluginValidation"]
+        assert tests_named(argv) == []
+
+    def test_a_local_build_for_testing_still_takes_no_suite(self, script: ModuleType,
+                                                            capsys: pytest.CaptureFixture[str]) -> None:
+        with pytest.raises(SystemExit) as refused:
+            script.XcodeRun.from_argv(["--action", "build-for-testing", "--suite", "unit"])
+        assert refused.value.code == 2
+
+    def test_a_step_needs_the_runner(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                     capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        with pytest.raises(SystemExit) as refused:
+            script.XcodeRun.from_argv(["--step", "project"])
+        assert refused.value.code == 2
+        assert "give --runner" in capsys.readouterr().err
+
+    def test_the_project_step_generates_the_project_and_nothing_else(self, script: ModuleType,
+                                                                     monkeypatch: pytest.MonkeyPatch,
+                                                                     capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        made: list[Path] = []
+        monkeypatch.setattr(script, "generate_project", lambda root: made.append(root) or 0)
+        run = script.XcodeRun.from_argv(["--runner", "--step", "project", "--suite", "unit"])
+        assert run.setup_step() == 0
+        assert made == [run.root]
+        assert "phase: generating the project" in capsys.readouterr().out
+
+    def test_the_simulator_step_boots_the_suites_simulator(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                           capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        booted: list[str] = []
+        monkeypatch.setattr(script, "silence_posterboard", booted.append)
+        run = script.XcodeRun.from_argv(["--runner", "--step", "simulator", "--suite", "ipad"])
+        assert run.setup_step() == 0
+        assert booted == ["iPad Air 11-inch (M4)"]
+        assert "phase: simulator ready (iPad Air 11-inch (M4))" in capsys.readouterr().out
+
+    def test_main_runs_a_step_without_the_build_queue(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                      tmp_path: Path) -> None:
+        root = tmp_path / "beside" / "fx-isoscope"
+        root.mkdir(parents=True)
+        (root.parent / script.SCOPEKIT).mkdir()
+        (root / "project.yml").write_text("name: FXIsoscope\n", encoding="utf-8")
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        monkeypatch.setattr(script, "WORKSPACE_ROOT", root)
+        monkeypatch.setattr(script.sys, "argv", ["xcode-test", "--runner", "--step", "project"])
+        monkeypatch.setattr(script, "generate_project", lambda root: 0)
+        monkeypatch.setattr(script, "through_build_queue", lambda run: pytest.fail("a step skips the queue"))
+        assert script.main() == 0
+
     def test_runner_is_refused_outside_github_actions(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                                       capsys: pytest.CaptureFixture[str]) -> None:
         monkeypatch.delenv(script.RUNNER_ENV, raising=False)

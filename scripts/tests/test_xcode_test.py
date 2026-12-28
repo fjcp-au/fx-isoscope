@@ -1483,18 +1483,14 @@ class TestPosterBoard:
                                                                    "GeneralMapsWidget", "maild"))
         assert script.quiet_labels(listing) == ["com.apple.maild"]
 
-    def test_the_pattern_removal_is_for_the_unit_tests_alone(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+    def test_the_pattern_removal_is_for_every_suite(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(script.RUNNER_ENV, "true")
-        for args, unit in (["--suite", "unit"], True), (["--suite", "ui-1"], False), (["--suite", "ipad"], False), \
-                          (["--only", "FXIsoscopeTests/ThermalLogTests"], True), \
-                          (["--only", "FXIsoscopeUITests/StatesUITests"], False):
-            assert script.XcodeRun.from_argv(["--runner", *args]).unit_only is unit, args
         calls: list[bool] = []
         monkeypatch.setattr(script, "quiet_services", lambda destination, deadline, patterns: calls.append(patterns))
         monkeypatch.setattr(script, "silence_posterboard", lambda device: True)
-        script.XcodeRun.from_argv(["--runner", "--step", "simulator", "--suite", "ui-1"]).setup_step()
-        script.XcodeRun.from_argv(["--runner", "--step", "simulator", "--suite", "unit"]).setup_step()
-        assert calls == [False, True]
+        for suite in ("ui-1", "ipad", "unit"):
+            script.XcodeRun.from_argv(["--runner", "--step", "simulator", "--suite", suite]).setup_step()
+        assert calls == [True, True, True]
 
     def test_the_simulators_labels_that_the_tests_do_not_need_are_found(self, script: ModuleType) -> None:
         listing = "\n".join(["PID\tStatus\tLabel", "-\t0\tcom.apple.maild", "412\t0\tcom.apple.chronod",

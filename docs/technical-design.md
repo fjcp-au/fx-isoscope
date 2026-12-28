@@ -902,11 +902,8 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
     - four free changes for the simulator's start (Felix, 2026-12-28 15:47; the limits stay)
         - **start it, then wait:** `--step boot` asks for the boot and returns, and `--step simulator` waits for it
         - **not during the build:** run 52228685203 started it during the no-simulator build, and its processes starved the runner (load 485, 91 MB free, build over its limit), so it starts after the build
-        - **cache a started simulator:** `ci.yml` restores `~/Library/Developer/CoreSimulator/Devices` before any `simctl` call, keyed on Xcode's version and the image's
-            - seen: `actions/cache` saves only on success, and every run so far failed, so nothing was ever saved
-            - seen: run 52231111130 booted a fresh simulator again, its first-start daemons running at load 440
-            - changed: restore and save are separate steps, and the save runs after the tests whatever their result
-        - **only a finished start is saved:** every simulator is shut down first, and the save needs the wait step and the shutdown (2 min) to have passed, because a saved cache is never replaced
+        - **no simulator cache (125700):** the cache of `~/Library/Developer/CoreSimulator/Devices` (restore, save and key) is dropped from `ci.yml`: the first run that restored it hung before the test runner connected, and a cold boot passed (run 52290431709)
+            - not proven until the deciding runs: one test class with the cache (branch at the sampling commit) and the full suite without it
         - **cache the build too:** the derived data is restored the same way and saved after the tests, never before them (a save loads the starved runner, and the tests have 5 min to start); the build stays on disk when they fail
         - **saves never fail the job:** both have `continue-on-error` and short limits (2 and 3 min), so each job allows a minute more than its steps add up to (Felix, 17:11: up to 120 in all)
         - **two jobs** (Tech Lead, 20:53; so the build's memory is gone before the simulator's services start): job `build` (49 min) has the setup steps, the first simulator call, the project, the one build (generic simulator destination, no simulator started or deleted; its own heartbeat status, `heartbeat-build`), then packs `Build/Products` (with the build's `.xctestrun`) into one tar (an artifact keeps no permissions or links, which an app needs), hands it over as the artifact `build-for-tests`, saves the build cache and uploads its log as `xcode-test-<suite>-build`
@@ -939,7 +936,6 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
     - the run's deadline (`RUN_TIMEOUT`) counts from the script's own start when there is no build queue, so the setup before xcodebuild counts too; a kill for it names the phase it stopped in, and the heartbeat names the current phase
     - `ci.yml` runs the run as separate workflow steps, each with its own `timeout-minutes` (135817), so a hang shows where it is
         - the runner's setup listing (Xcode version, runtimes, devices)
-        - a step that prints why the simulators are saved or not (the cache hit, the wait's and the shutdown's outcome)
         - the tests step posts a short commit status named `heartbeat` every 30 s (load, free memory, the compressor's and swap's sizes, the log's last line, which also times the tests step's package resolution), so a run whose runner dies still shows its last state (a step that ends posts one last status, success or failure); the workflow has `statuses: write` for it
         - `--runner --step project`: generate the project
         - `--runner --step simulator`: boot the suite's simulator

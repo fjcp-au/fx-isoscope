@@ -258,19 +258,7 @@ jobs:
         continue-on-error: true
         run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step machine
 
-      # 011909: a cache of the simulators' device set after a first start, so a later run skips that start's set-up;
-      # restored before any simctl call, since the first call starts CoreSimulator. Saved at the job's end, pass or fail
-      - name: Key for the simulator cache
-        id: simkey
-        timeout-minutes: 1
-        run: echo "key=simulators-$(xcodebuild -version | shasum | cut -c1-12)-${ImageVersion:-none}" >> "$GITHUB_OUTPUT"
-
-      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        id: simcache
-        with:
-          path: ~/Library/Developer/CoreSimulator/Devices
-          key: ${{ steps.simkey.outputs.key }}
-
+      # 125700: no cache of the simulators' device set: the run that restored one hung before the test runner connected
       # on macos-26 the first simctl call alone can take minutes while the runtimes mount (runner-images #15247)
       - name: First simulator call
         timeout-minutes: 5
@@ -369,34 +357,13 @@ jobs:
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action test-without-building --suite "$SUITE"
           fi
 
-      # a step killed at its limit may not have shut its simulators down, so shut them all down before the save;
-      # only a device that finished its first start (the wait step passed) is saved, since a saved cache is never replaced
+      # a step killed at its limit may not have shut its simulators down
       - name: Shut the simulators down
         timeout-minutes: 2
         id: shutdown
         if: always()
         continue-on-error: true
         run: xcrun simctl shutdown all
-
-      # 011909: run 52238001904 skipped the save below although the wait and the shutdown passed; this shows the values it tests
-      - name: Show why the simulators are saved or not
-        timeout-minutes: 1
-        if: always()
-        continue-on-error: true
-        env:
-          HIT: ${{ steps.simcache.outputs.cache-hit }}
-          BOOTED: ${{ steps.booted.outcome }}
-          SHUTDOWN: ${{ steps.shutdown.outcome }}
-        run: echo "cache-hit='$HIT' booted='$BOOTED' shutdown='$SHUTDOWN'"
-
-      - name: Save the simulators
-        timeout-minutes: 3
-        if: always() && steps.simcache.outputs.cache-hit != 'true' && steps.booted.outcome == 'success' && steps.shutdown.outcome == 'success'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: ~/Library/Developer/CoreSimulator/Devices
-          key: ${{ steps.simkey.outputs.key }}
 
       - name: Keep the log and results
         if: always()

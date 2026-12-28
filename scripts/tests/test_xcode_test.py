@@ -2307,11 +2307,11 @@ class TestWorkflowLimits:
         assert self.limits("Start the simulator") == (3, 3)
         assert self.limits("Wait for the simulator") == (10, 10)
 
-    def test_the_cache_is_restored_before_the_first_simulator_call_which_is_timed_alone(self) -> None:
+    def test_the_first_simulator_call_is_timed_alone_and_no_simulator_cache_is_restored(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")
         text  = text[text.index("\n  test:\n"):]
-        order = [text.index(part) for part in ("path: ~/Library/Developer/CoreSimulator/Devices",
-                                               "- name: First simulator call", "- name: Show the runner's setup")]
+        assert "CoreSimulator/Devices" not in text and "simcache" not in text and "simkey" not in text
+        order = [text.index(part) for part in ("- name: First simulator call", "- name: Show the runner's setup")]
         assert order == sorted(order)
         assert "time xcrun simctl list -j devices > /dev/null" in text
         assert self.limits("First simulator call") == (5, 5)
@@ -2331,26 +2331,21 @@ class TestWorkflowLimits:
         assert self.limits("Delete the simulators the tests do not use") == (2, 2)
         assert self.limits("Delete the simulator runtimes the tests do not use") == (3, 3)
 
-    def test_both_caches_are_saved_even_when_the_run_fails(self) -> None:
+    def test_the_build_cache_is_saved_even_when_the_run_fails(self) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")
         assert "uses: actions/cache@" not in text
-        assert text.count("actions/cache/restore@") == 2 and text.count("actions/cache/save@") == 2
-        for name in ("Save the simulators", "Save the build"):
-            step = text[text.index(f"- name: {name}"):].split("\n\n")[0]
-            assert "if: always() && steps." in step and "cache-hit != 'true'" in step
-            assert "continue-on-error: true" in step, "a failed save must not fail the job"
-        assert self.limits("Save the simulators") == (3, 3) and self.limits("Save the build") == (2, 2)
+        assert text.count("actions/cache/restore@") == 1 and text.count("actions/cache/save@") == 1
+        step = text[text.index("- name: Save the build"):].split("\n\n")[0]
+        assert "if: always() && steps." in step and "cache-hit != 'true'" in step
+        assert "continue-on-error: true" in step, "a failed save must not fail the job"
+        assert self.limits("Save the build") == (2, 2)
         assert text.index("- name: Hand the build to the tests") < text.index("- name: Save the build"), "a save before the hand-over loads the runner"
-        assert text.index("- name: Save the simulators") > text.index("- name: Run the tests")
 
-    def test_only_a_simulator_that_finished_starting_is_saved_after_a_shutdown_of_all(self) -> None:
+    def test_the_simulators_are_shut_down_after_the_tests_and_none_is_saved(self) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")
-        wait = text[text.index("- name: Wait for the simulator"):].split("\n\n")[0]
-        save = text[text.index("- name: Save the simulators"):].split("\n\n")[0]
-        assert "id: booted" in wait and "steps.booted.outcome == 'success'" in save
+        assert "- name: Save the simulators" not in text
         assert "run: xcrun simctl shutdown all\n" in text, "a failed shutdown must show"
-        assert "id: shutdown" in text and "steps.shutdown.outcome == 'success'" in save
-        assert text.index("- name: Shut the simulators down") < text.index("- name: Save the simulators")
+        assert text.index("- name: Shut the simulators down") > text.index("- name: Run the tests")
         assert "if: always()" in text[text.index("- name: Shut the simulators down"):].split("\n\n")[0]
 
     def test_spotlight_is_stopped_early_and_its_failure_is_allowed(self) -> None:
@@ -2410,7 +2405,7 @@ class TestWorkflowLimits:
             assert gone not in tests, f"the tests run from the .xctestrun alone, so {gone} is not needed there"
         assert "SourcePackages" not in text and "Package.resolved" not in text.replace("# ", "")
         assert "ImageVersion" in tests
-        assert "- name: Save the simulators" in tests and "- name: Save the simulators" not in build
+        assert "- name: Save the simulators" not in text
         assert "- name: Save the build" in build and "- name: Save the build" not in tests
 
 

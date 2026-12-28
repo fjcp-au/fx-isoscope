@@ -36,7 +36,7 @@ concurrency:
 jobs:
   test:
     runs-on: xcode-27
-    timeout-minutes: 100
+    timeout-minutes: 115
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
       # so the steps' output shows as it is written, not when a buffer fills
@@ -68,7 +68,10 @@ jobs:
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-dist"
           echo "$RUNNER_TEMP/xcodegen-dist/xcodegen/bin" >> "$GITHUB_PATH"
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # 011909: restore and save apart, so the save also runs after a failed run (actions/cache saves only on success,
+      # and every run so far failed, so nothing was ever saved)
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: derived
         with:
           path: fx-isoscope/build/DerivedData
           key: derived-data-${{ runner.os }}-${{ hashFiles('fx-isoscope/project.yml') }}-${{ github.sha }}
@@ -81,13 +84,14 @@ jobs:
         run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step machine
 
       # 011909: a cache of the simulators' device set after a first start, so a later run skips that start's set-up;
-      # restored before any simctl call, since the first call starts CoreSimulator. Saved when the job ends well
+      # restored before any simctl call, since the first call starts CoreSimulator. Saved at the job's end, pass or fail
       - name: Key for the simulator cache
         id: simkey
         timeout-minutes: 1
         run: echo "key=simulators-$(xcodebuild -version | shasum | cut -c1-12)-${ImageVersion:-none}" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        id: simcache
         with:
           path: ~/Library/Developer/CoreSimulator/Devices
           key: ${{ steps.simkey.outputs.key }}
@@ -173,6 +177,23 @@ jobs:
           else
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action test-without-building --suite "$SUITE"
           fi
+
+      # the script shuts its simulators down before it ends, so the device set is quiet here
+      - name: Save the simulators
+        timeout-minutes: 5
+        if: always() && steps.simcache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/Library/Developer/CoreSimulator/Devices
+          key: ${{ steps.simkey.outputs.key }}
+
+      - name: Save the build
+        timeout-minutes: 5
+        if: always() && steps.derived.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fx-isoscope/build/DerivedData
+          key: derived-data-${{ runner.os }}-${{ hashFiles('fx-isoscope/project.yml') }}-${{ github.sha }}
 
       - name: Keep the log and results
         if: always()

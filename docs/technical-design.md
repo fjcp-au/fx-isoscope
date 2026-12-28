@@ -902,7 +902,8 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
     - four free changes for the simulator's start (Felix, 2026-12-28 15:47; the limits stay)
         - **start it, then wait:** `--step boot` asks for the boot and returns, and `--step simulator` waits for it
         - **not during the build:** run 52228685203 started it during the no-simulator build, and its processes starved the runner (load 485, 91 MB free, build over its limit), so it starts after the build
-        - **cache a started simulator:** `ci.yml` restores `~/Library/Developer/CoreSimulator/Devices` before any `simctl` call, keyed on Xcode's version and the image's, and saves it when the job ends well
+        - **cache a started simulator:** `ci.yml` restores `~/Library/Developer/CoreSimulator/Devices` before any `simctl` call, keyed on Xcode's version and the image's, and saves it at the job's end, pass or fail (`actions/cache` saves only on success, and every run so far failed, so nothing was ever saved; run 52231111130 booted a fresh simulator again, with its first-start daemons running at load 440)
+        - **cache the build too:** the derived data is restored and saved the same way, so a failed run still leaves its build for the next
         - **time the first call alone:** the step "First simulator call" runs `simctl list -j devices`, which on macos-26 can take minutes while the runtimes mount
         - **wait for the full start, on one UDID:** `simctl bootstatus <udid> -b` on `first_device`, the first simulator of the name, never the name itself
             - the wait is what is left of `BOOT_WAIT` (540 s) after the earlier calls
@@ -918,7 +919,7 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
         - each takes the same `--suite` or `--only`, which names the simulator
         - the job sets `PYTHONUNBUFFERED`
         - the build and test steps allow 30 min, just over the script's own 29 min limit, so the script's "timed out in phase" message and its log come first
-        - the job allows 100 min, which covers the steps and the setup before them
+        - the job allows 115 min (the two save steps add 10), which covers the steps and the setup before them
         - with a `filter` (one test) the build step runs `--limit 15` and the test step `--limit 5`: `--limit MINUTES` (with `--runner`) sets the script's own run limit, and the step limits are 16 and 6 min, one above, so the script's message still comes first
         - the smallest pure unit test to try first is `FXIsoscopeTests/ThermalLogTests` (two tests of string formatting, no network or screen); `-only-testing` builds only the unit test target, not the UI tests
     - the `ipad` suite runs `IPadLayoutUITests` on `iPad Air 11` (`iPad Air 11-inch (M4)` on the runner image) and refuses a `device`

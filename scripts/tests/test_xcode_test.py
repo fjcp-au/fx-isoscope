@@ -1950,6 +1950,16 @@ class TestWorkflowLimits:
         assert "time xcrun simctl list -j devices > /dev/null" in text
         assert self.limits("First simulator call") == (5, 5)
 
+    def test_both_caches_are_saved_even_when_the_run_fails(self) -> None:
+        text = self.WORKFLOW.read_text(encoding="utf-8")
+        assert "uses: actions/cache@" not in text
+        assert text.count("actions/cache/restore@") == 2 and text.count("actions/cache/save@") == 2
+        for name in ("Save the simulators", "Save the build"):
+            step = text[text.index(f"- name: {name}"):].split("\n\n")[0]
+            assert "if: always() && steps." in step and "cache-hit != 'true'" in step
+            assert self.limits(name) == (5, 5)
+        assert text.index("- name: Save the simulators") > text.index("- name: Run the tests")
+
     def test_the_job_outlasts_its_steps(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")
         job   = re.search(r"^    timeout-minutes: (\d+)", text, re.MULTILINE)

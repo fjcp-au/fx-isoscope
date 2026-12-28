@@ -1966,7 +1966,7 @@ class TestWorkflowLimits:
             assert "if: always() && steps." in step and "cache-hit != 'true'" in step
             assert "continue-on-error: true" in step, "a failed save must not fail the job"
         assert self.limits("Save the simulators") == (3, 3) and self.limits("Save the build") == (2, 2)
-        assert text.index("- name: Build for testing") < text.index("- name: Save the build") < text.index("- name: Run the tests")
+        assert text.index("- name: Run the tests") < text.index("- name: Save the build"), "a save before the tests loads the runner"
         assert text.index("- name: Save the simulators") > text.index("- name: Run the tests")
 
     def test_only_a_simulator_that_finished_starting_is_saved_after_a_shutdown_of_all(self) -> None:

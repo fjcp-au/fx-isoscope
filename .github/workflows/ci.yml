@@ -167,16 +167,6 @@ jobs:
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action build-for-testing --suite "$SUITE"
           fi
 
-      # saved right after the build, so a later failure doesn't lose it; a save that fails must not fail the job
-      - name: Save the build
-        timeout-minutes: 2
-        if: always() && steps.derived.outputs.cache-hit != 'true'
-        continue-on-error: true
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: fx-isoscope/build/DerivedData
-          key: derived-data-${{ runner.os }}-${{ hashFiles('fx-isoscope/project.yml') }}-${{ github.sha }}
-
       - name: Run the tests
         timeout-minutes: ${{ inputs.filter != '' && 6 || 30 }}
         env:
@@ -206,6 +196,17 @@ jobs:
         with:
           path: ~/Library/Developer/CoreSimulator/Devices
           key: ${{ steps.simkey.outputs.key }}
+
+      # after the tests, never before: a save loads the starved runner, and the tests have only 5 min to start.
+      # The build stays on disk when they fail. A save that fails must not fail the job
+      - name: Save the build
+        timeout-minutes: 2
+        if: always() && steps.derived.outputs.cache-hit != 'true'
+        continue-on-error: true
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: fx-isoscope/build/DerivedData
+          key: derived-data-${{ runner.os }}-${{ hashFiles('fx-isoscope/project.yml') }}-${{ github.sha }}
 
       - name: Keep the log and results
         if: always()

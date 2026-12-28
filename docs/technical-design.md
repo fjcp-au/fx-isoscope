@@ -907,7 +907,7 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
             - seen: run 52231111130 booted a fresh simulator again, its first-start daemons running at load 440
             - changed: restore and save are separate steps, and the save runs after the tests whatever their result
         - **only a finished start is saved:** every simulator is shut down first, and the save needs the wait step and the shutdown (2 min) to have passed, because a saved cache is never replaced
-        - **cache the build too:** the derived data is restored the same way and saved right after the build for testing, so a later failure does not lose it
+        - **cache the build too:** the derived data is restored the same way and saved after the tests, never before them (a save loads the starved runner, and the tests have 5 min to start); the build stays on disk when they fail
         - **saves never fail the job:** both have `continue-on-error`, and short limits (2 and 3 min) taken from the setup steps' slack
         - **time the first call alone:** the step "First simulator call" runs `simctl list -j devices`, which on macos-26 can take minutes while the runtimes mount
         - **wait for the full start, on one UDID:** `simctl bootstatus <udid> -b` on `first_device`, the first simulator of the name, never the name itself

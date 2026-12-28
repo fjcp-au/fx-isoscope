@@ -900,7 +900,8 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
         - `simctl` kept silent when a call timed out (`SIMCTL_TIMEOUT` 120 s), so the boot step's calls could each stall unseen
         - a `simctl` call that takes `SLOW_SIMCTL` or more, or gets no answer, now prints a line, with a load sample after a silent one
     - four free changes for the simulator's start (Felix, 2026-12-28 15:47; the limits stay)
-        - **start it during the build:** `--step boot` asks for the boot and returns; CoreSimulator's own service finishes it while the no-simulator build runs, and `--step simulator` waits for it after
+        - **start it, then wait:** `--step boot` asks for the boot and returns, and `--step simulator` waits for it
+        - **not during the build:** run 52228685203 started it during the no-simulator build, and its processes starved the runner (load 485, 91 MB free, build over its limit), so it starts after the build
         - **cache a started simulator:** `ci.yml` restores `~/Library/Developer/CoreSimulator/Devices` before any `simctl` call, keyed on Xcode's version and the image's, and saves it when the job ends well
         - **time the first call alone:** the step "First simulator call" runs `simctl list -j devices`, which on macos-26 can take minutes while the runtimes mount
         - **wait for the full start, on one UDID:** `simctl bootstatus <udid> -b` on `first_device`, the first simulator of the name, never the name itself

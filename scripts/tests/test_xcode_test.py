@@ -1933,9 +1933,9 @@ class TestWorkflowLimits:
         assert f"--runner --limit {limit} --action" in text
         assert self.limits(step)[0] == limit + 1
 
-    def test_the_simulator_starts_before_the_build_and_is_waited_for_after_it(self) -> None:
+    def test_the_simulator_starts_after_the_build_with_none_never_during_it(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")
-        order = [text.index(name) for name in ("- name: Start the simulator", "- name: Build with no simulator",
+        order = [text.index(name) for name in ("- name: Build with no simulator", "- name: Start the simulator",
                                                "- name: Wait for the simulator", "- name: Build for testing")]
         assert order == sorted(order)
         assert "--step boot" in text and "--step simulator" in text

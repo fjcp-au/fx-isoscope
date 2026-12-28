@@ -281,6 +281,10 @@ class TestArguments:
         assert argv[-1] == "-only-testing:FXIsoscopeUITests/TreeUITests"
         assert "platform=iOS Simulator,name=iPad Air 11" in argv
 
+    def test_only_takes_several_classes_split_by_commas(self, script: ModuleType) -> None:
+        argv = argv_of(script, "--only", "FXIsoscopeUITests/AgentUITests,FXIsoscopeUITests/StatesUITests")
+        assert argv[-2:] == ["-only-testing:FXIsoscopeUITests/AgentUITests", "-only-testing:FXIsoscopeUITests/StatesUITests"]
+
     def test_parallel_runs_on_clones(self, script: ModuleType) -> None:
         argv = argv_of(script, "--suite", "ui-2", "--parallel", "3")
         at = argv.index("-parallel-testing-enabled")

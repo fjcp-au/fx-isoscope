@@ -2551,3 +2551,35 @@ class TestBeforeTheBoot:
                                                 args: list[str]) -> None:
         monkeypatch.setenv(script.RUNNER_ENV, "true")
         assert not script.XcodeRun.from_argv(["--runner", *args]).projectless
+
+    @pytest.mark.parametrize("args", [["--step", "boot"], ["--step", "simulator", "--suite", "unit"], ["--step", "machine"],
+                                      ["--action", "test-without-building"]])
+    def test_main_needs_no_scopekit_for_the_tests_jobs_steps(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                              tmp_path: Path, capsys: pytest.CaptureFixture[str],
+                                                              args: list[str]) -> None:
+        checkout = tmp_path / "alone" / "fx-isoscope"
+        checkout.mkdir(parents=True)
+        (checkout / "project.yml").write_text("name: x\n", encoding="utf-8")
+        real = script.XcodeRun.from_argv
+        monkeypatch.setattr(script.XcodeRun, "from_argv", classmethod(lambda cls, argv: dataclasses.replace(real(argv), root=checkout)))
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        monkeypatch.setattr(sys, "argv", ["xcode-test", "--runner", *args])
+        monkeypatch.setattr(script.XcodeRun, "setup_step", lambda self: 0)
+        monkeypatch.setattr(script.XcodeRun, "execute", lambda self: 0)
+        monkeypatch.setattr(script, "generate_project", lambda root: pytest.fail("no project here"))
+        assert script.main() == 0
+        assert "fx-scopekit" not in capsys.readouterr().out
+
+    def test_main_still_asks_for_scopekit_where_the_project_is_generated(self, script: ModuleType,
+                                                                         monkeypatch: pytest.MonkeyPatch,
+                                                                         tmp_path: Path,
+                                                                         capsys: pytest.CaptureFixture[str]) -> None:
+        checkout = tmp_path / "alone" / "fx-isoscope"
+        checkout.mkdir(parents=True)
+        (checkout / "project.yml").write_text("name: x\n", encoding="utf-8")
+        real = script.XcodeRun.from_argv
+        monkeypatch.setattr(script.XcodeRun, "from_argv", classmethod(lambda cls, argv: dataclasses.replace(real(argv), root=checkout)))
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        monkeypatch.setattr(sys, "argv", ["xcode-test", "--runner", "--step", "project"])
+        assert script.main() == 2
+        assert "no fx-scopekit beside the checkout" in capsys.readouterr().out

@@ -225,8 +225,8 @@ DISABLED_PLIST:  str                 = "data/var/db/com.apple.xpc.launchd/disabl
 POSTERBOARD:     str                 = "com.apple.PosterBoard"
 # written by the wait step when the boot has finished, so each load sample says how long after the boot it is
 BOOTED_AT_FILE:  str                 = "build/booted-at"
-# the run's root, which the samples read BOOTED_AT_FILE under: set by the run, so the sample and the wait step agree
 PROJECTLESS_STEPS: tuple[str, ...]   = ("machine", "trim-devices", "trim-runtimes", "boot", "simulator")
+# the run's root, which the samples read BOOTED_AT_FILE under: set by the run, so the sample and the wait step agree
 SAMPLE_ROOT:     Path                = Path()
 NO_XCTESTRUN_CODE: int               = 74
 LOAD_LINES:      int                 = 25
@@ -304,7 +304,7 @@ def main() -> int:
             print(f"refused: {refusal}")
             return REFUSED_EXIT
         return GitHubRun.from_root(run.root, run.suite or DEFAULT_SUITE, run.targets[0] if run.suite is None else "").execute()
-    if not (scopekit := run.root.parent / SCOPEKIT).is_dir():
+    if not run.projectless and not (scopekit := run.root.parent / SCOPEKIT).is_dir():
         print(f"error: no {SCOPEKIT} beside the checkout ({scopekit}), which project.yml reaches by ../{SCOPEKIT}; "
               f"for a worktree, link it: {WORKTREES}/{SCOPEKIT} -> ../../{SCOPEKIT}; nothing was built")
         return 2

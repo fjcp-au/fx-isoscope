@@ -1318,7 +1318,7 @@ class TestPosterBoard:
         calls: list[tuple[tuple[str, ...], int]] = []
         monkeypatch.setattr(script, "first_device", lambda destination: "U1")
         monkeypatch.setattr(script, "simctl_checked", lambda *args, timeout: (calls.append((args, timeout)) or (1, "no such")))
-        script.quiet_services("iPhone 18 Pro")
+        script.quiet_services("iPhone 18 Pro", time.perf_counter() + 1000)
         assert {timeout for _, timeout in calls} == {script.QUIET_TIMEOUT}
         for label in script.QUIET_SERVICES:
             assert (("spawn", "U1", "launchctl", "disable", f"system/{label}"), script.QUIET_TIMEOUT) in calls
@@ -1328,7 +1328,21 @@ class TestPosterBoard:
     def test_no_simulator_means_no_services_to_switch_off(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setattr(script, "first_device", lambda destination: None)
         monkeypatch.setattr(script, "simctl_checked", lambda *args, **kwargs: pytest.fail("no simulator, no call"))
-        script.quiet_services("iPhone 18 Pro")
+        script.quiet_services("iPhone 18 Pro", time.perf_counter() + 1000)
+
+    def test_services_are_left_alone_once_the_waits_deadline_has_passed(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                                        capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setattr(script, "first_device", lambda destination: "U1")
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, **kwargs: pytest.fail("no time, no call"))
+        script.quiet_services("iPhone 18 Pro", time.perf_counter() - 1)
+        assert "no time left" in capsys.readouterr().out
+
+    def test_a_call_never_outlasts_what_is_left_of_the_deadline(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
+        timeouts: list[int] = []
+        monkeypatch.setattr(script, "first_device", lambda destination: "U1")
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, timeout: (timeouts.append(timeout) or (0, "")))
+        script.quiet_services("iPhone 18 Pro", time.perf_counter() + 5.5)
+        assert timeouts and max(timeouts) <= 5
 
     def test_a_missing_simulator_fails_the_boot_step(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                                      capsys: pytest.CaptureFixture[str]) -> None:

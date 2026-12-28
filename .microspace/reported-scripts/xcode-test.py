@@ -548,10 +548,11 @@ class XcodeRun:
         if self.step == "boot":
             print(f"phase: starting the simulator {self.device}, to finish booting while the next step builds", flush=True)
             return start_boot(self.device)
+        started = time.perf_counter()
         print(f"phase: waiting for the simulator {self.device} to finish booting", flush=True)
         if silence_posterboard(self.device) is False:
             return SIMULATOR_NOT_READY_CODE
-        quiet_services(self.device)
+        quiet_services(self.device, started + BOOT_WAIT)
         print(f"phase: simulator ready ({self.device})", flush=True)
         return 0
 
@@ -1003,16 +1004,21 @@ def silence_posterboard(destination: str) -> bool:
     return True
 
 
-def quiet_services(destination: str) -> None:
+def quiet_services(destination: str, deadline: float) -> None:
     """
-    Switch off the services in QUIET_SERVICES in the booted destination, each call with its own short limit and none
-    able to fail the run: a service that is not there answers with an error, which is no matter.
+    Switch off the services in QUIET_SERVICES in the booted destination, none able to fail the run: a service that is
+    not there answers with an error, which is no matter. Each call has its own short limit and none outlasts the
+    deadline (a perf_counter time, the wait's end), so the step's own limit still comes after it.
     """
     if (udid := first_device(destination)) is None:
         return
-    for label in QUIET_SERVICES:
-        simctl_checked("spawn", udid, "launchctl", "disable", f"system/{label}", timeout=QUIET_TIMEOUT)
-        simctl_checked("spawn", udid, "launchctl", "bootout", f"system/{label}", timeout=QUIET_TIMEOUT)
+    calls = [(verb, label) for label in QUIET_SERVICES for verb in ("disable", "bootout")]
+    for done, (verb, label) in enumerate(calls):
+        left = int(deadline - time.perf_counter())
+        if left < 1:
+            print(f"phase: no time left, {len(calls) - done} of {len(calls)} service calls skipped", flush=True)
+            return
+        simctl_checked("spawn", udid, "launchctl", verb, f"system/{label}", timeout=min(QUIET_TIMEOUT, left))
     print(f"phase: switched off {len(QUIET_SERVICES)} simulator services the tests do not use", flush=True)
 
 

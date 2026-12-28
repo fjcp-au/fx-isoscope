@@ -188,6 +188,9 @@ LOAD_LINES:      int                 = 25
 RUNNER_JOBS:     str                 = "2"
 RUNNER_ARGS:     tuple[str, ...]     = ("-jobs", RUNNER_JOBS, "CODE_SIGNING_ALLOWED=NO", "-skipPackagePluginValidation")
 GENERIC_ARGS:    tuple[str, ...]     = ("ARCHS=arm64", "ONLY_ACTIVE_ARCH=NO")
+# the tests step only printed "Resolve Package Graph" for 5 min on the loaded runner (run 52231111130); the build for
+# testing has resolved the packages already, so the tests step neither resolves nor looks for updates
+NO_RESOLVE_ARGS: tuple[str, ...]     = ("-disableAutomaticPackageResolution", "-skipPackageUpdates")
 # the whole UI suite outlives the tool call's 30-minute wait, so these are refused
 WHOLE_SUITES:    tuple[str, ...]     = ("ui", "all")
 WHOLE_REFUSAL:   str                 = "the UI suite runs in two halves: `ui-1`, then `ui-2`"
@@ -519,7 +522,8 @@ class XcodeRun:
                 *(f"-only-testing:{target}" for target in self.targets),
                 *(f"-skip-testing:{skip}" for skip in self.skips),
                 *(GENERIC_ARGS if self.step == "generic-build" else ()),
-                *(RUNNER_ARGS if self.runner else ())]
+                *(RUNNER_ARGS if self.runner else ()),
+                *(NO_RESOLVE_ARGS if self.runner and self.action == "test-without-building" else ())]
 
     def setup_step(self) -> int:
         """

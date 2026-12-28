@@ -909,6 +909,7 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
             - the wait is what is left of `BOOT_WAIT` (540 s) after the earlier calls
             - when the start does not finish, the wait step fails with exit 8 and makes no further simulator calls
     - a runner run passes `-jobs 2` (`RUNNER_JOBS`)
+    - the runner's tests step adds `-disableAutomaticPackageResolution -skipPackageUpdates` (`NO_RESOLVE_ARGS`): run 52231111130's tests step printed only "Resolve Package Graph" for 5 min on the loaded runner, and the build for testing has resolved the packages already
     - the build with no simulator makes arm64 only (`ARCHS=arm64`)
     - the run's deadline (`RUN_TIMEOUT`) counts from the script's own start when there is no build queue, so the setup before xcodebuild counts too; a kill for it names the phase it stopped in, and the heartbeat names the current phase
     - `ci.yml` runs the run as separate workflow steps, each with its own `timeout-minutes` (135817), so a hang shows where it is

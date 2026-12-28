@@ -1627,6 +1627,13 @@ class TestDiagnostics:
         assert argv[argv.index("-jobs") + 1] == script.RUNNER_JOBS
         assert "ARCHS=arm64" not in argv, "only the build with no simulator is arm64 only"
 
+    @pytest.mark.parametrize(("action", "skips"), [("test-without-building", True), ("build-for-testing", False)])
+    def test_only_the_runners_tests_step_skips_package_resolution(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                                  action: str, skips: bool) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        argv = script.XcodeRun.from_argv(["--runner", "--action", action]).to_argv()
+        assert all(arg in argv for arg in script.NO_RESOLVE_ARGS) is skips
+
     def test_the_build_with_no_simulator_makes_arm64_only(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.setenv(script.RUNNER_ENV, "true")
         argv = script.XcodeRun.from_argv(["--runner", "--step", "generic-build", "--action", "build-for-testing"]).to_argv()

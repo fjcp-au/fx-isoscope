@@ -902,7 +902,7 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
         - each takes the same `--suite` or `--only`, which names the simulator
         - the job sets `PYTHONUNBUFFERED`
         - the build and test steps allow 30 min, just over the script's own 29 min limit, so the script's "timed out in phase" message and its log come first
-        - the job allows 90 min, which covers the steps and the setup before them
+        - the job allows 100 min, which covers the steps and the setup before them
         - with a `filter` (one test) the build step runs `--limit 15` and the test step `--limit 5`: `--limit MINUTES` (with `--runner`) sets the script's own run limit, and the step limits are 16 and 6 min, one above, so the script's message still comes first
         - the smallest pure unit test to try first is `FXIsoscopeTests/ThermalLogTests` (two tests of string formatting, no network or screen); `-only-testing` builds only the unit test target, not the UI tests
     - the `ipad` suite runs `IPadLayoutUITests` on `iPad Air 11` (`iPad Air 11-inch (M4)` on the runner image) and refuses a `device`

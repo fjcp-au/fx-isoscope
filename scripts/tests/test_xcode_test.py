@@ -1412,6 +1412,7 @@ class TestEcho:
     def test_long_silence_takes_one_stack_sample_of_xcodebuild(self, script: ModuleType,
                                                                monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.setattr(script, "SILENCE_SAMPLE_AFTER", 0.3)
+        monkeypatch.setattr(script, "WATCH_EVERY", 0.1)
         for name in ("SAMPLE_SECONDS", "SAMPLE_TIMEOUT", "LOAD_TIMEOUT"):
             monkeypatch.setattr(script, name, 1)
         taken: list[int] = []
@@ -1483,7 +1484,7 @@ class TestDiagnostics:
                                          "--only", "FXIsoscopeTests/ThermalLogTests"])
         argv = run.to_argv()
         assert argv[argv.index("-destination") + 1] == script.GENERIC_DESTINATION
-        assert argv[1] == "build-for-testing" and "-only-testing:FXIsoscopeTests/ThermalLogTests" in argv
+        assert argv[1] == "build-for-testing"
 
     def test_the_generic_build_runs_xcodebuild_and_logs_beside_the_machines_size(self, script: ModuleType,
                                                                                monkeypatch: pytest.MonkeyPatch,

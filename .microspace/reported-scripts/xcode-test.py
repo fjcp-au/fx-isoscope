@@ -608,7 +608,7 @@ class XcodeRun:
             # one log for the run's steps, so the machine's size and an earlier build stay beside this one
             append_log(self.root, f"== {self.step or self.action} ==")
         output, code = run_watched(self.to_argv(), self.root, run_deadline(started), watch, echo=self.runner,
-                                   runlog=runlog)
+                                   runlog=runlog if self.runner else None)
         if self.runner:
             runlog.finish(output)
         else:
@@ -766,7 +766,7 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
     proc = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
                             errors="replace")
     reader = EchoReader.start(proc) if echo else None
-    next_sample = time.monotonic() + SAMPLE_EVERY
+    next_sample = time.monotonic() + SAMPLE_EVERY if runlog else 0.0
     stack_taken = False
     try:
         while True:

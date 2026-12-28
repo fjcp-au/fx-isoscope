@@ -156,6 +156,7 @@ def crash_reports(script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path_
     monkeypatch.setattr(script, "DYLD_CACHE", root / "dyld")
     monkeypatch.setattr(script, "CRASH_REPORTS", root / "DiagnosticReports")
     monkeypatch.setattr(script, "DEVICES_DIR", root / "Devices")
+    monkeypatch.setattr(script, "BOOTED_AT_FILE", str(root / "booted-at"))
     return root / "DiagnosticReports"
 
 

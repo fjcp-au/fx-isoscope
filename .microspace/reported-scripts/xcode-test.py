@@ -161,7 +161,10 @@ RUNNER_STEPS:    tuple[str, ...]     = ("project", "simulator", "machine", "gene
 SAMPLE_EVERY:        Seconds         = 30.0
 SILENCE_SAMPLE_AFTER: Seconds        = 300.0
 SAMPLE_SECONDS:  int                 = 30
-SAMPLE_TIMEOUT:  Seconds             = 90.0
+# each load command's limit, and the stack sample's (SAMPLE_SECONDS of sampling, then its write); a sample is skipped when the
+# deadline is nearer than its worst case, so the script's own timeout message and log always come first
+LOAD_TIMEOUT:    Seconds             = 10.0
+SAMPLE_TIMEOUT:  Seconds             = 45.0
 SAMPLE_FILE:     str                 = "build/xcodebuild.sample.txt"
 GENERIC_DESTINATION: str             = "generic/platform=iOS Simulator"
 MACHINE_COMMANDS: tuple[tuple[str, ...], ...] = (
@@ -600,11 +603,14 @@ class XcodeRun:
         started = time.monotonic()
         if self.runner:
             print(f"phase: xcodebuild {self.action} started", flush=True)
-        output, code = run_watched(self.to_argv(), self.root, run_deadline(started), watch, echo=self.runner,
-                                   sample_file=self.root / SAMPLE_FILE)
+        runlog = RunLog(self.root, self.root / SAMPLE_FILE)
         if self.runner:
             # one log for the run's steps, so the machine's size and an earlier build stay beside this one
-            append_log(self.root, f"== {self.step or self.action} ==\n{output}")
+            append_log(self.root, f"== {self.step or self.action} ==")
+        output, code = run_watched(self.to_argv(), self.root, run_deadline(started), watch, echo=self.runner,
+                                   runlog=runlog)
+        if self.runner:
+            runlog.finish(output)
         else:
             log = self.root / LOG_FILE
             log.parent.mkdir(parents=True, exist_ok=True)
@@ -688,7 +694,7 @@ def dyld_cache_present() -> bool:
         return False
 
 
-def capture(argv: tuple[str, ...], timeout: Seconds = SAMPLE_TIMEOUT) -> str:
+def capture(argv: tuple[str, ...], timeout: Seconds = LOAD_TIMEOUT) -> str:
     """
     The output of one diagnostic command, or a line saying why there is none.
     """
@@ -700,6 +706,8 @@ def capture(argv: tuple[str, ...], timeout: Seconds = SAMPLE_TIMEOUT) -> str:
 
 
 def append_log(root: Path, text: str) -> None:
+    if not text:
+        return
     log = root / LOG_FILE
     log.parent.mkdir(parents=True, exist_ok=True)
     with log.open("a", encoding="utf-8") as out:
@@ -719,19 +727,40 @@ def stack_sample(pid: int, sample_file: Path) -> str:
     What xcodebuild is doing, from macOS's `sample` over SAMPLE_SECONDS.
     """
     sample_file.parent.mkdir(parents=True, exist_ok=True)
-    said = capture(("sample", str(pid), str(SAMPLE_SECONDS), "-file", str(sample_file)))
+    said = capture(("sample", str(pid), str(SAMPLE_SECONDS), "-file", str(sample_file)), SAMPLE_TIMEOUT)
     body = sample_file.read_text(encoding="utf-8", errors="replace") if sample_file.is_file() else "(no sample file)"
     return f"== xcodebuild silent: stack sample ==\n{said}{body}\n"
 
 
+@dataclass
+class RunLog:
+    """
+    Where a runner run's diagnostics go as they are taken: the log file, written in step with the run.
+    """
+    root:        Path
+    sample_file: Path
+    # how many characters of xcodebuild's output are in the log file already
+    written:     int = 0
+
+    def add(self, reader: EchoReader, sample: str) -> None:
+        text = reader.text()
+        append_log(self.root, text[self.written:] + sample)
+        self.written = len(text)
+
+    def finish(self, output: str) -> None:
+        append_log(self.root, output[self.written:])
+        self.written = len(output)
+
+
 def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatch | None,
-                echo: bool = False, sample_file: Path | None = None) -> tuple[str, int]:
+                echo: bool = False, runlog: RunLog | None = None) -> tuple[str, int]:
     """
     Run xcodebuild to its end, unless a SpringBoard crash or the deadline comes first: either kills it.
     With echo, each result line (RESULT_LINE) and phase change (PHASE_LINES) is printed as xcodebuild writes it, and a
     heartbeat line every HEARTBEAT_EVERY of silence, for a log read while the run goes.
-    With echo, the log also gets a load sample every SAMPLE_EVERY, and one stack sample of xcodebuild (to sample_file)
-    after SILENCE_SAMPLE_AFTER of no output from it.
+    With echo and a runlog, the log file gets xcodebuild's output at each sample, a load sample every SAMPLE_EVERY and
+    one stack sample of xcodebuild after SILENCE_SAMPLE_AFTER of no output from it, each written as it is taken, so a
+    kill of the script leaves them on disk.
     """
     # in this script's process group, never a session of its own: MICA ends the group when it ends the script
     proc = subprocess.Popen(argv, cwd=root, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
@@ -754,12 +783,14 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
                     pass
             if reader and reader.quiet_for() >= HEARTBEAT_EVERY:
                 reader.beat()
-            if reader and time.monotonic() >= next_sample:
-                reader.lines.append(load_sample())
+            if reader and runlog and time.monotonic() >= next_sample:
+                if deadline - time.monotonic() > LOAD_TIMEOUT * len(LOAD_COMMANDS):
+                    runlog.add(reader, load_sample())
                 next_sample = time.monotonic() + SAMPLE_EVERY
-            if reader and sample_file and not stack_taken and reader.silent_for() >= SILENCE_SAMPLE_AFTER:
+            if (reader and runlog and not stack_taken and reader.silent_for() >= SILENCE_SAMPLE_AFTER
+                    and deadline - time.monotonic() > SAMPLE_SECONDS + SAMPLE_TIMEOUT + LOAD_TIMEOUT):
                 stack_taken = True
-                reader.lines.append(stack_sample(proc.pid, sample_file))
+                runlog.add(reader, stack_sample(proc.pid, runlog.sample_file))
             if watch and (crash := watch.first_crash()):
                 return killed(proc, f"error: SpringBoard crashed in the simulator ({crash.name}), so the run was "
                                     f"stopped at its first crash; the shared library cache may be gone: {REPAIR}",

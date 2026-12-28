@@ -1280,12 +1280,12 @@ class TestEcho:
     """
 
     def run(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, mode: str, echo: bool,
-            watch: Any, deadline: float = 30) -> tuple[str, int]:
+            watch: Any, deadline: float = 30, runlog: Any = None) -> tuple[str, int]:
         monkeypatch.setattr(script, "WATCH_EVERY", 0.1)
         monkeypatch.setattr(script, "KILL_GRACE", 2.0)
         (stub := tmp_path / "build.py").write_text(ECHO_STUB, encoding="utf-8")
         return script.run_watched([sys.executable, "-I", str(stub), mode], Path.cwd(), time.monotonic() + deadline,
-                                  watch, echo=echo)
+                                  watch, echo=echo, runlog=runlog)
 
     def test_results_appear_before_the_run_ends(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                                 tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -1359,30 +1359,69 @@ class TestEcho:
         self.run(script, monkeypatch, tmp_path, "hang", False, None, deadline=1.5)
         assert "still running" not in capsys.readouterr().out
 
-    def test_a_runner_run_samples_the_machines_load_into_its_output(self, script: ModuleType,
+    def test_a_runner_run_writes_load_samples_to_the_log_as_it_goes(self, script: ModuleType,
                                                                     monkeypatch: pytest.MonkeyPatch,
                                                                     tmp_path: Path) -> None:
         monkeypatch.setattr(script, "SAMPLE_EVERY", 0.2)
+        monkeypatch.setattr(script, "LOAD_TIMEOUT", 0.01)
         monkeypatch.setattr(script, "load_sample", lambda: "== load ==\n")
-        output, _ = self.run(script, monkeypatch, tmp_path, "hang", True, None, deadline=1.5)
-        assert "== load ==" in output
+        self.run(script, monkeypatch, tmp_path, "hang", True, None, deadline=1.5,
+                 runlog=script.RunLog(tmp_path, tmp_path / "s.txt"))
+        log = (tmp_path / script.LOG_FILE).read_text(encoding="utf-8")
+        assert "== load ==" in log and "testOne]' passed" in log, "the sample and xcodebuild's own output"
 
-    def test_no_load_sample_without_the_flag(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+    def test_a_killed_script_still_leaves_a_sample_in_the_log(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                              tmp_path: Path) -> None:
+        monkeypatch.setattr(script, "SAMPLE_EVERY", 0.2)
+        monkeypatch.setattr(script, "LOAD_TIMEOUT", 0.01)
+        monkeypatch.setattr(script, "load_sample", lambda: "== load ==\n")
+
+        class Killed:
+            def first_crash(self) -> None:
+                if (tmp_path / script.LOG_FILE).is_file():
+                    raise KeyboardInterrupt
+
+        with pytest.raises(KeyboardInterrupt):
+            self.run(script, monkeypatch, tmp_path, "hang", True, Killed(),
+                     runlog=script.RunLog(tmp_path, tmp_path / "s.txt"))
+        assert "== load ==" in (tmp_path / script.LOG_FILE).read_text(encoding="utf-8")
+
+    def test_a_sample_is_skipped_when_the_deadline_is_too_near(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                              tmp_path: Path) -> None:
+        monkeypatch.setattr(script, "SAMPLE_EVERY", 0.2)
+        monkeypatch.setattr(script, "load_sample", lambda: pytest.fail("the deadline was too near"))
+        self.run(script, monkeypatch, tmp_path, "hang", True, None, deadline=1.5,
+                 runlog=script.RunLog(tmp_path, tmp_path / "s.txt"))
+
+    def test_no_load_sample_without_a_runlog(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                              tmp_path: Path) -> None:
         monkeypatch.setattr(script, "SAMPLE_EVERY", 0.2)
-        monkeypatch.setattr(script, "load_sample", lambda: pytest.fail("no sampler without echo"))
-        self.run(script, monkeypatch, tmp_path, "hang", False, None, deadline=1.5)
+        monkeypatch.setattr(script, "load_sample", lambda: pytest.fail("no sampler without a log"))
+        self.run(script, monkeypatch, tmp_path, "hang", True, None, deadline=1.5)
+
+    def test_samples_stay_out_of_the_heartbeats_last_output(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                           tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setattr(script, "SAMPLE_EVERY", 0.2)
+        monkeypatch.setattr(script, "HEARTBEAT_EVERY", 0.3)
+        monkeypatch.setattr(script, "LOAD_TIMEOUT", 0.01)
+        monkeypatch.setattr(script, "load_sample", lambda: "== load ==\n")
+        self.run(script, monkeypatch, tmp_path, "hang", True, None, deadline=1.5,
+                 runlog=script.RunLog(tmp_path, tmp_path / "s.txt"))
+        assert "last output: == load" not in capsys.readouterr().out
 
     def test_long_silence_takes_one_stack_sample_of_xcodebuild(self, script: ModuleType,
                                                                monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.setattr(script, "SILENCE_SAMPLE_AFTER", 0.3)
+        for name in ("SAMPLE_SECONDS", "SAMPLE_TIMEOUT", "LOAD_TIMEOUT"):
+            monkeypatch.setattr(script, name, 1)
         taken: list[int] = []
         monkeypatch.setattr(script, "stack_sample", lambda pid, file: taken.append(pid) or "== stack ==\n")
         stub = tmp_path / "quiet.py"
         stub.write_text("import time\ntime.sleep(60)\n", encoding="utf-8")
-        output, code = script.run_watched([sys.executable, "-I", str(stub)], tmp_path, time.monotonic() + 7, None,
-                                          echo=True, sample_file=tmp_path / "s.txt")
-        assert code == script.TIMED_OUT_CODE and len(taken) == 1 and "== stack ==" in output
+        _, code = script.run_watched([sys.executable, "-I", str(stub)], tmp_path, time.monotonic() + 7, None,
+                                     echo=True, runlog=script.RunLog(tmp_path, tmp_path / "s.txt"))
+        assert code == script.TIMED_OUT_CODE and len(taken) == 1
+        assert "== stack ==" in (tmp_path / script.LOG_FILE).read_text(encoding="utf-8")
 
     def test_output_is_not_silence(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.setattr(script, "SILENCE_SAMPLE_AFTER", 60.0)
@@ -1390,7 +1429,7 @@ class TestEcho:
         stub = tmp_path / "talk.py"
         stub.write_text("print('x', flush=True)\n", encoding="utf-8")
         script.run_watched([sys.executable, "-I", str(stub)], tmp_path, time.monotonic() + 30, None,
-                           echo=True, sample_file=tmp_path / "s.txt")
+                           echo=True, runlog=script.RunLog(tmp_path, tmp_path / "s.txt"))
 
 
 class TestDiagnostics:
@@ -1416,7 +1455,7 @@ class TestDiagnostics:
                                                       tmp_path: Path) -> None:
         target = tmp_path / "build" / "s.txt"
 
-        def fake(argv: tuple[str, ...]) -> str:
+        def fake(argv: tuple[str, ...], timeout: float) -> str:
             target.write_text("the stack\n", encoding="utf-8")
             return "$ sample\n"
 
@@ -1425,7 +1464,7 @@ class TestDiagnostics:
 
     def test_stack_sample_says_when_there_is_no_file(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                                     tmp_path: Path) -> None:
-        monkeypatch.setattr(script, "capture", lambda argv: "$ sample\n")
+        monkeypatch.setattr(script, "capture", lambda argv, timeout: "$ sample\n")
         assert "(no sample file)" in script.stack_sample(42, tmp_path / "gone" / "s.txt")
 
     def test_the_machine_step_prints_and_starts_the_log(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,

@@ -320,7 +320,7 @@ class TestArguments:
         assert argv[1] == "build-for-testing"
         assert "platform=iOS Simulator,name=iPad Air 11-inch (M4)" in argv
         assert argv[-2:] == ["CODE_SIGNING_ALLOWED=NO", "-skipPackagePluginValidation"]
-        assert tests_named(argv) == []
+        assert tests_named(argv) == ["-only-testing:FXIsoscopeUITests/IPadLayoutUITests"], "only its suite's target"
 
     def test_a_local_build_for_testing_still_takes_no_suite(self, script: ModuleType,
                                                             capsys: pytest.CaptureFixture[str]) -> None:
@@ -1484,7 +1484,18 @@ class TestDiagnostics:
                                          "--only", "FXIsoscopeTests/ThermalLogTests"])
         argv = run.to_argv()
         assert argv[argv.index("-destination") + 1] == script.GENERIC_DESTINATION
-        assert argv[1] == "build-for-testing"
+        assert argv[1] == "build-for-testing" and "-only-testing:FXIsoscopeTests/ThermalLogTests" in argv
+
+    def test_a_runners_filtered_build_for_testing_builds_only_that_target(self, script: ModuleType,
+                                                                       monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        run = script.XcodeRun.from_argv(["--runner", "--action", "build-for-testing", "--only",
+                                         "FXIsoscopeTests/ThermalLogTests"])
+        assert "-only-testing:FXIsoscopeTests/ThermalLogTests" in run.to_argv()
+
+    def test_a_local_build_for_testing_still_builds_everything(self, script: ModuleType) -> None:
+        assert not [a for a in script.XcodeRun.from_argv(["--action", "build-for-testing"]).to_argv()
+                    if a.startswith("-only-testing")]
 
     def test_the_generic_build_runs_xcodebuild_and_logs_beside_the_machines_size(self, script: ModuleType,
                                                                                monkeypatch: pytest.MonkeyPatch,

@@ -467,7 +467,8 @@ class XcodeRun:
         if args.action == PREVIEW:
             return cls(action=args.action, targets=(), device=PREVIEW_DEVICE, screen=args.screen, item=item, priority=args.priority,
                        root=root)
-        if args.action not in TESTING:
+        # a runner's build-for-testing builds only the targets its --only or suite names (-only-testing), like its test run
+        if args.action not in TESTING and not (args.runner and args.action == "build-for-testing"):
             return cls(action=args.action, targets=(), device=device, item=item, priority=args.priority, root=root,
                        runner=args.runner, step=args.step)
         if args.only:

@@ -1222,7 +1222,7 @@ class TestPosterBoard:
 
         def checked(*args: str, **kwargs: Any) -> tuple[int, str]:
             calls.append(args)
-            assert kwargs == {"timeout": script.BOOT_WAIT}
+            assert script.BOOT_WAIT - 5 <= kwargs["timeout"] <= script.BOOT_WAIT
             return 0, ""
 
         monkeypatch.setattr(script, "simctl", simctl)
@@ -1249,13 +1249,38 @@ class TestPosterBoard:
         script.silence_posterboard("iPhone 18 Pro")
         assert all("U2" not in call for call in calls)
 
-    def test_a_boot_that_does_not_finish_is_said(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
-                                                 capsys: pytest.CaptureFixture[str]) -> None:
+    @pytest.mark.parametrize("code", [124, 1])
+    def test_a_boot_that_does_not_finish_fails_the_wait_and_asks_nothing_more(
+            self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+            code: int) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        calls: list[tuple[str, ...]] = []
+
+        def simctl(*args: str) -> str:
+            calls.append(args)
+            return json.dumps({"devices": {"iOS": [{"udid": "U1", "name": "iPhone 18 Pro"}]}}) \
+                if args[:3] == ("list", "devices", "available") else ""
+
+        monkeypatch.setattr(script, "simctl", simctl)
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, **kwargs: (code, "no answer"))
+        run = script.XcodeRun.from_argv(["--runner", "--step", "simulator", "--suite", "unit"])
+        assert run.setup_step() == script.SIMULATOR_NOT_READY_CODE
+        out = capsys.readouterr().out
+        assert f"error: iPhone 18 Pro (U1) had not finished booting (bootstatus exit {code}" in out
+        assert "no answer" in out and "simulator ready" not in out
+        assert not any("spawn" in call for call in calls)
+
+    def test_the_wait_is_what_is_left_after_the_calls_before_it(self, script: ModuleType,
+                                                                monkeypatch: pytest.MonkeyPatch) -> None:
+        clock = iter([0.0, 100.0])
+        monkeypatch.setattr(script.time, "perf_counter", lambda: next(clock))
+        waits: list[int] = []
         monkeypatch.setattr(script, "simctl", lambda *args: json.dumps({"devices": {"iOS": [
             {"udid": "U1", "name": "iPhone 18 Pro"}]}}) if args[:3] == ("list", "devices", "available") else "")
-        monkeypatch.setattr(script, "simctl_checked", lambda *args, **kwargs: (script.TIMED_OUT_CODE, "no answer"))
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, timeout: (waits.append(timeout), (1, ""))[1])
         script.silence_posterboard("iPhone 18 Pro")
-        assert f"error: iPhone 18 Pro (U1) had not finished booting after {script.BOOT_WAIT} s" in capsys.readouterr().out
+        assert waits == [script.BOOT_WAIT - 100]
+
 
     def test_the_boot_step_asks_for_the_boot_and_returns(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
                                                          capsys: pytest.CaptureFixture[str]) -> None:

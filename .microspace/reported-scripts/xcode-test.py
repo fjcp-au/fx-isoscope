@@ -97,6 +97,7 @@ TEST_DEVICE:     str                 = "FX Test "
 TEST_TYPE:       str                 = "iPhone 18 Pro"
 TEST_DEVICE_FAILED: int              = 6
 SIMULATOR_MISSING_CODE: int          = 7
+SIMULATOR_NOT_READY_CODE: int        = 8
 BUNDLE_ID:       str                 = "au.fjcp.fx-isoscope"
 APP_GLOB:        str                 = "Build/Products/*-iphonesimulator/FXIsoscope.app"
 SCREEN_NAME:     re.Pattern[str]     = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]*$")
@@ -537,7 +538,8 @@ class XcodeRun:
             print(f"phase: starting the simulator {self.device}, to finish booting while the next step builds", flush=True)
             return start_boot(self.device)
         print(f"phase: waiting for the simulator {self.device} to finish booting", flush=True)
-        silence_posterboard(self.device)
+        if silence_posterboard(self.device) is False:
+            return SIMULATOR_NOT_READY_CODE
         print(f"phase: simulator ready ({self.device})", flush=True)
         return 0
 
@@ -571,7 +573,10 @@ class XcodeRun:
         if self.device.startswith(TEST_DEVICE) and device_udid(self.device, TEST_TYPE) is None:
             print(f"error: could not make the simulator {self.device} ({TEST_TYPE}); nothing was run")
             return TEST_DEVICE_FAILED
-        silence_posterboard(self.device)
+        if silence_posterboard(self.device) is False:
+            shut_down(self.device, self.parallel)
+            delete_test_device(self.device)
+            return SIMULATOR_NOT_READY_CODE
         if self.runner:
             print(f"phase: simulator ready ({self.device})", flush=True)
         try:
@@ -958,26 +963,32 @@ def booted() -> dict[UDID, str]:
     return {device["udid"]: device["name"] for devices in listing.get("devices", {}).values() for device in devices}
 
 
-def silence_posterboard(destination: str) -> None:
+def silence_posterboard(destination: str) -> bool:
     """
     The simulator's PosterBoard crash-loops (macOS crash dialogs, a PosterBoard-*.ips per crash) when the runtime has
     no default wallpaper, and an erased or new simulator brings it back. Disabling its launchd job in the
     destination persists across boots. The destination is booted (and left booted for xcodebuild) so the check works;
-    the run's `finally` shuts it down.
+    the run's `finally` shuts it down. False when the boot did not finish: nothing more is asked of it then.
     """
+    started = time.perf_counter()
     if (udid := first_device(destination)) is None:
-        return
+        return True
     if udid not in booted():
         simctl("boot", udid)
-    # on the one UDID, never the name, and until the boot has finished (-b), not until the call returns
-    code, out = simctl_checked("bootstatus", udid, "-b", timeout=BOOT_WAIT)
-    if code == TIMED_OUT_CODE:
-        print(f"error: {destination} ({udid}) had not finished booting after {BOOT_WAIT} s")
+    # on the one UDID, never the name, and until the boot has finished (-b), not until the call returns; the calls
+    # before it count against BOOT_WAIT, so the wait ends before the step's own limit
+    left = max(1, int(BOOT_WAIT - (time.perf_counter() - started)))
+    code, out = simctl_checked("bootstatus", udid, "-b", timeout=left)
+    if code != 0:
+        print(f"error: {destination} ({udid}) had not finished booting (bootstatus exit {code} after at most {left} s): "
+              f"{' '.join(out.split())}")
+        return False
     if 'com.apple.PosterBoard" => disabled' in simctl("spawn", udid, "launchctl", "print-disabled", "system"):
-        return
+        return True
     simctl("spawn", udid, "launchctl", "disable", "system/com.apple.PosterBoard")
     simctl("spawn", udid, "launchctl", "bootout", "system/com.apple.PosterBoard")
     print(f"PosterBoard disabled in {destination}")
+    return True
 
 
 def start_boot(destination: str) -> int:

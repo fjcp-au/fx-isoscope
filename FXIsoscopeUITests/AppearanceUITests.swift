@@ -26,6 +26,9 @@ final class AppearanceUITests: DemoUITestCase {
   /// in the Plan file and in its agent's reply, with the system light and dark. The
   /// screenshots are kept for the user: the links beside the human's message.
   func testAListLinkAndATableLinkAreOneBlue() {
+    // Four panes, each opened twice (light, dark) with a screenshot: past the 2 minute default
+    // on GitHub's 3-CPU runner (run 52381757857). The slow part is the runner, not a hang.
+    executionTimeAllowance = 360
     let was = XCUIDevice.shared.appearance
     if was != .unspecified {
       addTeardownBlock { @MainActor in XCUIDevice.shared.appearance = was }

@@ -155,6 +155,7 @@ def crash_reports(script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path_
     (root / "DiagnosticReports").mkdir()
     monkeypatch.setattr(script, "DYLD_CACHE", root / "dyld")
     monkeypatch.setattr(script, "CRASH_REPORTS", root / "DiagnosticReports")
+    monkeypatch.setattr(script, "DEVICES_DIR", root / "Devices")
     return root / "DiagnosticReports"
 
 
@@ -2374,7 +2375,10 @@ class TestWorkflowLimits:
         assert "--step trim-" not in build, "nothing is deleted before the build"
         assert "name: build-for-tests" in build and "name: build-for-tests" in tests
         assert build.index("tar -czf") < build.index("actions/upload-artifact"), "an artifact keeps no permissions"
-        assert tests.index("--step project") < tests.index("tar -xzf"), "the generated project must not wipe the build's resolved file"
+        for gone in ("--step project", "XcodeGen", "fx-scopekit"):
+            assert gone not in tests, f"the tests run from the .xctestrun alone, so {gone} is not needed there"
+        assert "SourcePackages" not in text and "Package.resolved" not in text.replace("# ", "")
+        assert "ImageVersion" in tests
         assert "- name: Save the simulators" in tests and "- name: Save the simulators" not in build
         assert "- name: Save the build" in build and "- name: Save the build" not in tests
 
@@ -2398,3 +2402,128 @@ class TestLimit:
         monkeypatch.setenv("GITHUB_ACTIONS", "true")
         with pytest.raises(SystemExit):
             script.XcodeRun.from_argv(["--runner", "--limit", "0"])
+
+
+class TestBeforeTheBoot:
+    """
+    011909, Tech Lead's piece: services off before the boot, tests from the .xctestrun alone, sleepd and assistantd kept,
+    and what the next log must show.
+    """
+
+    def test_the_services_are_written_into_the_disabled_plist_before_the_boot(self, script: ModuleType,
+                                                                              monkeypatch: pytest.MonkeyPatch,
+                                                                              capsys: pytest.CaptureFixture[str]) -> None:
+        events: list[str] = []
+        monkeypatch.setattr(script, "first_device", lambda destination: "U1")
+        monkeypatch.setattr(script, "booted", lambda: {})
+        monkeypatch.setattr(script, "simctl", lambda *args: events.append(" ".join(args)) or "")
+        assert script.start_boot("iPhone 18 Pro") == 0
+        assert script.disabled_labels("U1") == {script.POSTERBOARD, *script.QUIET_SERVICES}
+        assert events == ["boot U1"]
+        assert "written into the device's disabled.plist before its boot" in capsys.readouterr().out
+
+    def test_what_the_plist_already_holds_is_kept(self, script: ModuleType) -> None:
+        plist = script.DEVICES_DIR / "U1" / script.DISABLED_PLIST
+        plist.parent.mkdir(parents=True)
+        plist.write_bytes(script.plistlib.dumps({"com.apple.other": True, "com.apple.kept": False}))
+        script.disable_before_boot("U1")
+        held = script.plistlib.loads(plist.read_bytes())
+        assert held["com.apple.other"] is True and held["com.apple.kept"] is False and held[script.POSTERBOARD] is True
+
+    def test_a_plist_that_cannot_be_written_is_said_and_never_fails(self, script: ModuleType,
+                                                                    monkeypatch: pytest.MonkeyPatch,
+                                                                    tmp_path: Path) -> None:
+        blocker = tmp_path / "file"
+        blocker.write_text("x", encoding="utf-8")
+        monkeypatch.setattr(script, "DEVICES_DIR", blocker)
+        assert "could not write" in script.disable_before_boot("U1")
+        assert script.disabled_labels("U1") == set()
+
+    def test_services_off_before_the_boot_are_not_switched_off_again(self, script: ModuleType,
+                                                                     monkeypatch: pytest.MonkeyPatch,
+                                                                     capsys: pytest.CaptureFixture[str]) -> None:
+        calls: list[tuple[str, ...]] = []
+        monkeypatch.setattr(script, "first_device", lambda destination: "U1")
+        monkeypatch.setattr(script, "simctl_checked", lambda *args, timeout: (calls.append(args) or (0, "")))
+        script.disable_before_boot("U1")
+        script.quiet_services("iPhone 18 Pro", time.perf_counter() + 1000)
+        assert calls == []
+        assert f"{len(script.QUIET_SERVICES)} services were off before the boot" in capsys.readouterr().out
+
+    def test_sleepd_and_assistantd_are_never_removed(self, script: ModuleType) -> None:
+        listing = "\n".join(f"-\t0\t{label}" for label in
+                            ("com.apple.sleepd", "com.apple.assistantd", "com.apple.siriactionsd", "com.apple.maild"))
+        assert script.quiet_labels(listing) == ["com.apple.maild", "com.apple.siriactionsd"]
+        assert not any(word in ("sleep", "assistantd") for word in script.QUIET_PATTERNS)
+
+    def test_a_runners_tests_run_from_the_xctestrun_alone(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                          tmp_path: Path) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        products = tmp_path / script.DERIVED_DATA / "Build/Products"
+        products.mkdir(parents=True)
+        (products / "FXIsoscope_iphonesimulator27.0-arm64.xctestrun").write_text("", encoding="utf-8")
+        run = script.XcodeRun.from_argv(["--runner", "--action", "test-without-building", "--only", "FXIsoscopeTests/ThermalLogTests"])
+        argv = dataclasses.replace(run, root=tmp_path).to_argv()
+        assert argv[argv.index("-xctestrun") + 1] == str(products / "FXIsoscope_iphonesimulator27.0-arm64.xctestrun")
+        for gone in ("-project", "-scheme", "-derivedDataPath", *script.NO_RESOLVE_ARGS):
+            assert gone not in argv
+        assert "-only-testing:FXIsoscopeTests/ThermalLogTests" in argv and "-destination" in argv
+        assert dataclasses.replace(run, root=tmp_path).runner_tests
+
+    def test_the_project_is_not_generated_for_the_tests_job(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                            tmp_path: Path) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        run = script.XcodeRun.from_argv(["--runner", "--action", "test-without-building"])
+        assert run.runner_tests
+        assert not script.XcodeRun.from_argv(["--runner", "--action", "build-for-testing"]).runner_tests
+        assert not script.XcodeRun.from_argv(["--runner", "--step", "simulator"]).runner_tests
+
+    def test_the_machine_step_prints_the_image_version(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                      tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        monkeypatch.setenv("ImageOS", "macos26")
+        monkeypatch.setenv("ImageVersion", "20261216.1")
+        monkeypatch.setattr(script, "capture", lambda argv: "")
+        run = dataclasses.replace(script.XcodeRun.from_argv(["--runner", "--step", "machine"]), root=tmp_path)
+        run.setup_step()
+        assert "image: macos26 20261216.1" in capsys.readouterr().out
+
+    def test_a_load_sample_counts_the_simulator_processes_and_the_time_since_the_boot(self, script: ModuleType,
+                                                                                    monkeypatch: pytest.MonkeyPatch,
+                                                                                    tmp_path: Path) -> None:
+        monkeypatch.chdir(tmp_path)
+        (tmp_path / "build").mkdir()
+        (tmp_path / script.BOOTED_AT_FILE).write_text(str(time.time() - 125), encoding="utf-8")
+
+        def capture(argv: tuple[str, ...], timeout: float = 0) -> str:
+            return ("/Library/CoreSimulator/Volumes/a/launchd_sim\n/usr/bin/x\n/Users/r/CoreSimulator/Devices/U/b\n"
+                    if argv[0] == "ps" and argv[-1] == "comm" else "")
+
+        monkeypatch.setattr(script, "capture", capture)
+        sample = script.memory_sample()
+        assert "simulator processes: 2, 125 s after the boot" in sample
+
+    def test_a_load_sample_before_the_boot_says_no_time(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                        tmp_path: Path) -> None:
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(script, "capture", lambda argv, timeout=0: "")
+        assert "simulator processes: 0\n" in script.memory_sample()
+
+    def test_the_wait_step_marks_the_boot_and_the_sampler_counts_every_call(self, script: ModuleType,
+                                                                            monkeypatch: pytest.MonkeyPatch,
+                                                                            tmp_path: Path) -> None:
+        monkeypatch.setenv(script.RUNNER_ENV, "true")
+        monkeypatch.setattr(script, "silence_posterboard", lambda destination: True)
+        monkeypatch.setattr(script, "quiet_services", lambda *args, **kwargs: None)
+        run = dataclasses.replace(script.XcodeRun.from_argv(["--runner", "--step", "simulator"]), root=tmp_path)
+        assert run.setup_step() == 0
+        assert float((tmp_path / script.BOOTED_AT_FILE).read_text(encoding="utf-8")) > 0
+        assert script.MEMORY_CALLS == 3
+
+    def test_the_first_test_case_is_timed(self, script: ModuleType, capsys: pytest.CaptureFixture[str]) -> None:
+        proc = subprocess.Popen(["printf", "Build ok\\nTest Case '-[A b]' started.\\nTest Case '-[A c]' started.\\n"],
+                                stdout=subprocess.PIPE, text=True)
+        reader = script.EchoReader.start(proc)
+        reader.finished(5)
+        out = capsys.readouterr().out
+        assert out.count("phase: first test case after") == 1

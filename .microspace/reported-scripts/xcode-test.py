@@ -47,6 +47,7 @@ import fcntl
 import json
 import math
 import os
+import plistlib
 import re
 import shutil
 import signal
@@ -139,6 +140,7 @@ PHASE_LINES:     tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^\*\* (TEST )?BUILD FAILED \*\*"),               "build failed"),
     (re.compile(r"^Test Suite '(All|Selected) tests' started"),   "build done, testing started"),
 )
+FIRST_CASE:      re.Pattern[str]     = re.compile(r"^Test [Cc]ase '.*' started")
 SAFE_NAME:       re.Pattern[str]     = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_/ .-]*$")
 FAILURE_MARKERS: tuple[str, ...]     = (" error: ", "** BUILD FAILED **", "** TEST FAILED **", "✘", "' failed (")
 WARNING_MARKER:  str                 = " warning: "
@@ -208,14 +210,24 @@ QUIET_TIMEOUT:   int                 = 20
 # The unit tests host the app alone, so for the unit suite every launchd job of the simulator whose label holds one of
 # these is removed. Not chronod, widget, maps or routined: the app has Live Activities, a widget extension, location and
 # geocoding, which those serve (the UI and iPad suites use all of it, so they get none of this removal)
-QUIET_PATTERNS:  tuple[str, ...]     = ("maild", "icloudmail", "health", "fitness", "sleep",
-                                        "siriactionsd", "assistantd", "siriinference", "screentime",
+QUIET_PATTERNS:  tuple[str, ...]     = ("maild", "icloudmail", "health", "fitness",
+                                        "siriactionsd", "siriinference", "screentime",
                                         "calaccessd", "mobilecal", "parsecd", "spotlight", "passbook", "familycircle",
                                         "backgroundshortcutrunner", "mediaanalysisd", "photoanalysisd", "amsengagementd",
                                         "promotedcontentd", "amsondevicestoraged", "reminders", "mirrored")
 # a label with one of these is never removed: the springboard and the test host need them
-QUIET_KEEP:      tuple[str, ...]     = ("springboard", "backboard", "testmanager", "xctest", "au.fjcp", "runningboard")
+# sleepd and assistantd too: SpringBoard spins without them (Tech Lead, 011909)
+QUIET_KEEP:      tuple[str, ...]     = ("springboard", "backboard", "testmanager", "xctest", "au.fjcp", "runningboard",
+                                        "sleepd", "assistantd")
+# item 1: these go into the device's disabled.plist before its boot, so launchd never starts them
+DEVICES_DIR:     Path                = Path.home() / "Library/Developer/CoreSimulator/Devices"
+DISABLED_PLIST:  str                 = "data/var/db/com.apple.xpc.launchd/disabled.plist"
+POSTERBOARD:     str                 = "com.apple.PosterBoard"
+# written by the wait step when the boot has finished, so each load sample says how long after the boot it is
+BOOTED_AT_FILE:  str                 = "build/booted-at"
 LOAD_LINES:      int                 = 25
+# vm_stat, sysctl and ps: the calls memory_sample makes besides LOAD_COMMANDS
+MEMORY_CALLS:    int                 = 3
 # the runner has 3 CPUs and 7 GB: its first diagnostic run (011909) showed a load of 77 and no memory left, so xcodebuild
 # runs fewer jobs at once, and the build with no simulator makes arm64 only (a generic destination builds every arch)
 RUNNER_JOBS:     str                 = "2"
@@ -307,7 +319,7 @@ def main() -> int:
               f"{RUN_TIMEOUT // 60} min)")
     for signum in STOP_SIGNALS:
         signal.signal(signum, stop)
-    if not (run.root / PROJECT).is_dir() and (code := generate_project(run.root)) != 0:
+    if not run.runner_tests and not (run.root / PROJECT).is_dir() and (code := generate_project(run.root)) != 0:
         return code
     return run.execute()
 
@@ -546,13 +558,23 @@ class XcodeRun:
             return "the GitHub run takes the suite's own simulator and runs one at a time: for --device or --parallel leave local true"
         return None
 
+    @property
+    def xctestrun(self) -> Path | None:
+        """
+        The `.xctestrun` the build for testing left, which a runner's tests run from alone: no project is opened and no
+        package resolved. None for any other run, and when the build left none.
+        """
+        if not (self.runner and self.action == "test-without-building"):
+            return None
+        return next(iter(sorted((self.root / DERIVED_DATA / "Build/Products").glob("*.xctestrun"))), None)
+
     def to_argv(self) -> list[str]:
         testing = self.testing
+        xctestrun = self.xctestrun
         return ["xcodebuild", "build" if self.action == PREVIEW else self.action,
-                "-project",         PROJECT,
-                "-scheme",          SCHEME,
+                *(["-xctestrun", str(xctestrun)] if xctestrun else ["-project", PROJECT, "-scheme", SCHEME]),
                 "-destination",     GENERIC_DESTINATION if self.step == "generic-build" else f"platform=iOS Simulator,name={self.device}",
-                "-derivedDataPath", DERIVED_DATA,
+                *([] if xctestrun else ["-derivedDataPath", DERIVED_DATA]),
                 *(["-resultBundlePath", RESULT_BUNDLE] if testing else []),
                 *(["-test-timeouts-enabled", "YES",
                    "-default-test-execution-time-allowance", str(TEST_ALLOWANCE)] if testing else []),
@@ -564,7 +586,7 @@ class XcodeRun:
                 *(f"-skip-testing:{skip}" for skip in self.skips),
                 *(GENERIC_ARGS if self.step == "generic-build" else ()),
                 *(RUNNER_ARGS if self.runner else ()),
-                *(NO_RESOLVE_ARGS if self.runner and self.step != "generic-build" and self.action in RESOLVED_ACTIONS else ()),
+                *(NO_RESOLVE_ARGS if self.runner and not xctestrun and self.step != "generic-build" and self.action in RESOLVED_ACTIONS else ()),
                 *(["-parallel-testing-enabled", "NO"] if self.runner and testing and not self.parallel else [])]
 
     def setup_step(self) -> int:
@@ -592,11 +614,21 @@ class XcodeRun:
         if silence_posterboard(self.device) is False:
             return SIMULATOR_NOT_READY_CODE
         booted_at = time.perf_counter()
+        mark = self.root / BOOTED_AT_FILE
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.write_text(str(time.time()), encoding="utf-8")
         print(f"phase: booted in {round(booted_at - started)} s", flush=True)
         quiet_services(self.device, started + BOOT_WAIT, patterns=self.unit_only)
         print(f"phase: services took {round(time.perf_counter() - booted_at)} s", flush=True)
         print(f"phase: simulator ready ({self.device}) after {round(time.perf_counter() - started)} s", flush=True)
         return 0
+
+    @property
+    def runner_tests(self) -> bool:
+        """
+        Whether this is a runner's tests from the build's files alone (no project is needed).
+        """
+        return self.runner and self.action == "test-without-building" and not self.step
 
     @property
     def unit_only(self) -> bool:
@@ -610,7 +642,8 @@ class XcodeRun:
         """
         Print the runner's CPUs, memory and disk, and start the log with them: GitHub's set-up names only the image.
         """
-        text = "== the runner's machine ==\n" + "".join(capture(argv) for argv in MACHINE_COMMANDS)
+        image = f"image: {os.environ.get('ImageOS', '?')} {os.environ.get('ImageVersion', '?')}\n"
+        text = "== the runner's machine ==\n" + image + "".join(capture(argv) for argv in MACHINE_COMMANDS)
         print(text, flush=True)
         append_log(self.root, text)
         return 0
@@ -815,7 +848,19 @@ def memory_sample() -> str:
     swap   = capture(("sysctl", "vm.swapusage")).splitlines()[1:2]
     moved  = " ".join(f"{name.lower()} +{value - VM_LAST[name]}" for name, value in counts.items() if name in VM_LAST)
     VM_LAST.update(counts)
-    return "== memory ==\n" + "\n".join(swap) + f"\nsince the last sample: {moved or 'first sample'}\n"
+    procs  = sum("/CoreSimulator/" in line for line in capture(("ps", "-Ao", "comm")).splitlines())
+    return ("== memory ==\n" + "\n".join(swap) + f"\nsince the last sample: {moved or 'first sample'}"
+            f"\nsimulator processes: {procs}{since_boot()}\n")
+
+
+def since_boot() -> str:
+    """
+    How long ago the wait step saw the simulator booted, as text for a load sample; empty before that.
+    """
+    try:
+        return f", {round(time.time() - float(Path(BOOTED_AT_FILE).read_text(encoding='utf-8')))} s after the boot"
+    except (OSError, ValueError):
+        return ""
 
 
 def load_sample() -> str:
@@ -921,7 +966,7 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
                     stack_taken = True
                     sampler.start(lambda: stack_sample(proc.pid, runlog.sample_file))
                 elif time.monotonic() >= next_sample:
-                    if deadline - time.monotonic() > LOAD_TIMEOUT * len(LOAD_COMMANDS):
+                    if deadline - time.monotonic() > LOAD_TIMEOUT * (len(LOAD_COMMANDS) + MEMORY_CALLS):
                         sampler.start(load_sample)
                     next_sample = time.monotonic() + SAMPLE_EVERY
             if watch and (crash := watch.first_crash()):
@@ -956,6 +1001,8 @@ class EchoReader:
     # when xcodebuild last wrote a line (a heartbeat moves `spoke`, never this)
     heard:   Seconds = field(default_factory=time.monotonic)
     phase:   str     = "building"
+    born:    float   = field(default_factory=time.perf_counter)
+    first_case: bool = False
 
     @classmethod
     def start(cls, proc: subprocess.Popen[str]) -> Self:
@@ -969,6 +1016,9 @@ class EchoReader:
                 lines.append(line)
                 reader.heard = time.monotonic()
                 reader.say(line.rstrip())
+                if not reader.first_case and FIRST_CASE.match(line):
+                    reader.first_case = True
+                    reader.say(f"phase: first test case after {round(time.perf_counter() - reader.born)} s")
                 if phase := next((said for pattern, said in PHASE_LINES if pattern.match(line)), None):
                     reader.phase = phase
                     reader.say(f"phase: {phase}")
@@ -1126,8 +1176,9 @@ def quiet_services(destination: str, deadline: float, patterns: bool = False) ->
         code, listing = simctl_checked("spawn", udid, "launchctl", "list", timeout=min(QUIET_TIMEOUT, left))
         found = quiet_labels(listing) if code == 0 else []
         print(f"phase: {len(found)} of the simulator's services match; listing: {'ok' if code == 0 else 'failed'}", flush=True)
+    early = disabled_labels(udid)
     calls = [("remove", label) for label in found] + \
-            [(verb, f"system/{label}") for label in QUIET_SERVICES for verb in ("disable", "bootout")]
+            [(verb, f"system/{label}") for label in QUIET_SERVICES if label not in early for verb in ("disable", "bootout")]
     for done, (verb, label) in enumerate(calls):
         left = int(deadline - time.perf_counter())
         if left < 1:
@@ -1135,7 +1186,8 @@ def quiet_services(destination: str, deadline: float, patterns: bool = False) ->
             return
         code, _ = simctl_checked("spawn", udid, "launchctl", verb, label, timeout=min(QUIET_TIMEOUT, left))
         print(f"service {verb} {label}: exit {code}", flush=True)
-    print(f"phase: tried to switch off {len(found) + len(QUIET_SERVICES)} simulator services the tests do not use: "
+    print(f"phase: {len(early & set(QUIET_SERVICES))} services were off before the boot; tried to switch off "
+          f"{len(calls)} more the tests do not use: "
           f"{' '.join(found)}", flush=True)
 
 
@@ -1158,9 +1210,36 @@ def start_boot(destination: str) -> int:
         print(f"error: no simulator named {destination} is available")
         return SIMULATOR_MISSING_CODE
     if udid not in booted():
+        print(f"phase: {disable_before_boot(udid)}", flush=True)
         simctl("boot", udid)
     print(f"simulator {destination} ({udid}) is starting", flush=True)
     return 0
+
+
+def disable_before_boot(udid: UDID) -> str:
+    """
+    Put PosterBoard and QUIET_SERVICES into the shut-down device's disabled.plist, so launchd never starts them: that costs
+    no process, where a switch-off after the boot comes after each one has started. Nothing here may fail the run.
+    """
+    plist = DEVICES_DIR / udid / DISABLED_PLIST
+    labels = (POSTERBOARD, *QUIET_SERVICES)
+    try:
+        current = plistlib.loads(plist.read_bytes()) if plist.is_file() else {}
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        plist.write_bytes(plistlib.dumps({**current, **dict.fromkeys(labels, True)}))
+    except (OSError, ValueError, plistlib.InvalidFileException) as error:
+        return f"could not write the device's disabled.plist, the services are switched off after the boot instead: {error}"
+    return f"{len(labels)} services written into the device's disabled.plist before its boot"
+
+
+def disabled_labels(udid: UDID) -> set[str]:
+    """
+    The labels the device's disabled.plist holds as disabled.
+    """
+    try:
+        return {label for label, off in plistlib.loads((DEVICES_DIR / udid / DISABLED_PLIST).read_bytes()).items() if off is True}
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return set()
 
 
 def ios_version(runtime: str) -> tuple[int, ...] | None:

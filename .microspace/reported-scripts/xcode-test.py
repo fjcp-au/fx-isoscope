@@ -890,8 +890,6 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
                 return killed(proc, f"error: xcodebuild timed out after {RUN_TIMEOUT // 60} min and was killed",
                               TIMED_OUT_CODE, reader)
     finally:
-        if sampler:
-            sampler.join(SAMPLER_JOIN)
         # a kill of this script (SIGTERM, SIGINT, SIGHUP) takes the build with it
         if proc.poll() is None:
             # MICA KILLs this script's process group 3 s after its TERM (spawn.rs's KILL_GRACE), xcodebuild's children
@@ -899,6 +897,9 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
             # follows gets the time
             proc.kill()
             proc.wait()
+        # after the kill, and never on a cancel (an exception out of the loop): the shutdown needs that time
+        if sampler and sys.exc_info()[0] is None:
+            sampler.join(SAMPLER_JOIN)
 
 
 @dataclass

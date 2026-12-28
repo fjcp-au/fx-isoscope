@@ -104,14 +104,13 @@ jobs:
             sudo -n launchctl bootout system/com.apple.$service || true
           done
           sudo -n launchctl bootout system/com.apple.metadata.mdwrite || true
-          for service in ReportCrash ReportCrash.Root ecosystemanalyticsd; do
+          for service in ecosystemanalyticsd; do
             sudo -n launchctl disable system/com.apple.$service || true
             sudo -n launchctl bootout system/com.apple.$service || true
           done
           sudo -n pkill -SIGKILL spotlightknowledged || true
           sudo -n pkill -SIGKILL -f "Metadata.framework/Versions/A/Support/mds" || true
           sudo -n pkill -SIGKILL ecosystemd || true
-          defaults write com.apple.CrashReporter DialogType none || true
           defaults write com.apple.dt.XCBuild IgnoreFileSystemDeviceInodeChanges -bool YES || true
 
       # 011909: a cache of the simulators' device set after a first start, so a later run skips that start's set-up;
@@ -147,6 +146,7 @@ jobs:
 
       - name: Show the runner's setup
         timeout-minutes: 1
+        continue-on-error: true
         run: |
           xcodebuild -version
           xcrun simctl list runtimes

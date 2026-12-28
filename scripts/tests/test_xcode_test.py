@@ -1782,6 +1782,35 @@ class TestEcho:
                            echo=True, runlog=script.RunLog(tmp_path, tmp_path / "s.txt"))
         assert "== slow sample ==" in (tmp_path / script.LOG_FILE).read_text(encoding="utf-8")
 
+    def test_a_cancel_kills_xcodebuild_and_never_waits_for_a_sample(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                                    tmp_path: Path) -> None:
+        joined: list[float] = []
+        monkeypatch.setattr(script.Sampler, "join", lambda self, timeout: joined.append(timeout))
+        started: list[subprocess.Popen[str]] = []
+        real = subprocess.Popen
+
+        def spy(*args: Any, **kwargs: Any) -> subprocess.Popen[str]:
+            started.append(real(*args, **kwargs))
+            return started[-1]
+
+        monkeypatch.setattr(script.subprocess, "Popen", spy)
+
+        class Cancelling:
+            def first_crash(self) -> None:
+                script.stop(signal.SIGTERM, None)
+
+        with pytest.raises(SystemExit):
+            self.run(script, monkeypatch, tmp_path, "hang", True, Cancelling(), runlog=script.RunLog(tmp_path, tmp_path / "s.txt"))
+        assert started[0].poll() is not None, "xcodebuild is dead first"
+        assert joined == [], "a cancel does not wait for a sample"
+
+    def test_a_normal_end_waits_for_the_sample_after_the_kill(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch,
+                                                              tmp_path: Path) -> None:
+        joined: list[float] = []
+        monkeypatch.setattr(script.Sampler, "join", lambda self, timeout: joined.append(timeout))
+        self.run(script, monkeypatch, tmp_path, "quick", True, None, runlog=script.RunLog(tmp_path, tmp_path / "s.txt"))
+        assert joined == [script.SAMPLER_JOIN]
+
     def test_output_is_not_silence(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.setattr(script, "SILENCE_SAMPLE_AFTER", 60.0)
         monkeypatch.setattr(script, "stack_sample", lambda pid, file: pytest.fail("it was not silent"))
@@ -2243,6 +2272,7 @@ class TestWorkflowLimits:
         assert "continue-on-error: true" in step
         assert "IgnoreFileSystemDeviceInodeChanges -bool YES" in step and "mdutil -a -d" in step
         assert all(line.endswith("|| true") for line in step.splitlines() if "sudo -n" in line and "do" not in line.split())
+        assert "ReportCrash" not in step and "CrashReporter" not in step, "the SpringBoard crash watch reads its reports"
         assert self.limits("Switch off the runner's background services") == (1, 1)
         assert text.index("Switch off the runner's") < text.index("- name: Build with no simulator")
 

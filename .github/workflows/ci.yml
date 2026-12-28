@@ -22,7 +22,7 @@ on:
           - ipad
         default: unit
       filter:
-        description: One test class or test, or several separated by commas (FXIsoscopeUITests/AgentUITests,FXIsoscopeUITests/StatesUITests), instead of the suite; each run has its own 16 min cap, so a suite too big for one runner is run as several of these; it builds only that test's target, with a 15 min build and a 5 min test
+        description: One test class or test, or several separated by commas or by | (FXIsoscopeUITests/AgentUITests,FXIsoscopeUITests/StatesUITests, or AgentUITests|StatesUITests: a name with no / is a class of FXIsoscopeUITests), instead of the suite; each run has its own 25 min cap, so a suite too big for one runner is run as several of these; it builds only that test's target, with a 15 min build and a 5 min test
         type: string
         default: ""
 
@@ -160,8 +160,10 @@ jobs:
           beat=$!
           # the last status carries the step's result; a runner that dies leaves its last pending one
           trap 'code=$?; kill $beat; if [ $code -eq 0 ]; then post success; else post failure; fi' EXIT
+          # classes separated by |, with the target left off, become one comma list (the filter's characters are limited)
+          ONLY=$(printf '%s' "$FILTER" | awk -F'|' '{for(i=1;i<=NF;i++) printf "%s%s%s", (i>1?",":""), ($i ~ /\//?"":"FXIsoscopeUITests/"), $i}')
           if [ -n "$FILTER" ]; then
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 15 --step generic-build --action build-for-testing --only "$FILTER"
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 15 --step generic-build --action build-for-testing --only "$ONLY"
           else
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step generic-build --action build-for-testing --suite "$SUITE"
           fi
@@ -311,8 +313,9 @@ jobs:
           SUITE: ${{ inputs.suite }}
           FILTER: ${{ inputs.filter }}
         run: |
+          ONLY=$(printf '%s' "$FILTER" | awk -F'|' '{for(i=1;i<=NF;i++) printf "%s%s%s", (i>1?",":""), ($i ~ /\//?"":"FXIsoscopeUITests/"), $i}')
           if [ -n "$FILTER" ]; then
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step boot --only "$FILTER"
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step boot --only "$ONLY"
           else
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step boot --suite "$SUITE"
           fi
@@ -324,8 +327,9 @@ jobs:
           SUITE: ${{ inputs.suite }}
           FILTER: ${{ inputs.filter }}
         run: |
+          ONLY=$(printf '%s' "$FILTER" | awk -F'|' '{for(i=1;i<=NF;i++) printf "%s%s%s", (i>1?",":""), ($i ~ /\//?"":"FXIsoscopeUITests/"), $i}')
           if [ -n "$FILTER" ]; then
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step simulator --only "$FILTER"
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step simulator --only "$ONLY"
           else
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step simulator --suite "$SUITE"
           fi
@@ -385,7 +389,7 @@ jobs:
           retention-days: 7
 
       - name: Run the tests
-        timeout-minutes: ${{ inputs.filter != '' && 16 || 30 }}
+        timeout-minutes: ${{ inputs.filter != '' && 25 || 30 }}
         env:
           SUITE: ${{ inputs.suite }}
           FILTER: ${{ inputs.filter }}
@@ -416,8 +420,9 @@ jobs:
           beat=$!
           # the last status carries the step's result; a runner that dies leaves its last pending one
           trap 'code=$?; kill $beat $samp; if [ $code -eq 0 ]; then post success; else post failure; fi' EXIT
+          ONLY=$(printf '%s' "$FILTER" | awk -F'|' '{for(i=1;i<=NF;i++) printf "%s%s%s", (i>1?",":""), ($i ~ /\//?"":"FXIsoscopeUITests/"), $i}')
           if [ -n "$FILTER" ]; then
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 15 --action test-without-building --only "$FILTER"
+            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 24 --action test-without-building --only "$ONLY"
           else
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action test-without-building --suite "$SUITE"
           fi

@@ -1974,7 +1974,8 @@ class TestWorkflowLimits:
         wait = text[text.index("- name: Wait for the simulator"):].split("\n\n")[0]
         save = text[text.index("- name: Save the simulators"):].split("\n\n")[0]
         assert "id: booted" in wait and "steps.booted.outcome == 'success'" in save
-        assert "run: xcrun simctl shutdown all" in text
+        assert "run: xcrun simctl shutdown all\n" in text, "a failed shutdown must show"
+        assert "id: shutdown" in text and "steps.shutdown.outcome == 'success'" in save
         assert text.index("- name: Shut the simulators down") < text.index("- name: Save the simulators")
         assert "if: always()" in text[text.index("- name: Shut the simulators down"):].split("\n\n")[0]
 

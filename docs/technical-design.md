@@ -906,7 +906,7 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
             - seen: `actions/cache` saves only on success, and every run so far failed, so nothing was ever saved
             - seen: run 52231111130 booted a fresh simulator again, its first-start daemons running at load 440
             - changed: restore and save are separate steps, and the save runs after the tests whatever their result
-        - **only a finished start is saved:** every simulator is shut down first, and the save needs the wait step to have passed, because a saved cache is never replaced
+        - **only a finished start is saved:** every simulator is shut down first, and the save needs the wait step and the shutdown (2 min) to have passed, because a saved cache is never replaced
         - **cache the build too:** the derived data is restored the same way and saved right after the build for testing, so a later failure does not lose it
         - **saves never fail the job:** both have `continue-on-error`, and short limits (2 and 3 min) taken from the setup steps' slack
         - **time the first call alone:** the step "First simulator call" runs `simctl list -j devices`, which on macos-26 can take minutes while the runtimes mount
@@ -914,7 +914,9 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
             - the wait is what is left of `BOOT_WAIT` (540 s) after the earlier calls
             - when the start does not finish, the wait step fails with exit 8 and makes no further simulator calls
     - a runner run passes `-jobs 2` (`RUNNER_JOBS`)
-    - the runner's tests step adds `-disableAutomaticPackageResolution -skipPackageUpdates` (`NO_RESOLVE_ARGS`): run 52231111130's tests step printed only "Resolve Package Graph" for 5 min on the loaded runner, and the build for testing has resolved the packages already
+    - the runner's tests step skips package resolution (`NO_RESOLVE_ARGS`)
+        - seen: run 52231111130's tests step printed only "Resolve Package Graph" for 5 min on the loaded runner
+        - changed: it adds `-disableAutomaticPackageResolution -skipPackageUpdates`, since the build for testing has resolved the packages already
     - the build with no simulator makes arm64 only (`ARCHS=arm64`)
     - the run's deadline (`RUN_TIMEOUT`) counts from the script's own start when there is no build queue, so the setup before xcodebuild counts too; a kill for it names the phase it stopped in, and the heartbeat names the current phase
     - `ci.yml` runs the run as separate workflow steps, each with its own `timeout-minutes` (135817), so a hang shows where it is

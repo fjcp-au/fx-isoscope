@@ -80,7 +80,7 @@ jobs:
 
       # the machine's size first: GitHub's set-up names the image, not the hardware (011909)
       - name: Show the machine's size
-        timeout-minutes: 2
+        timeout-minutes: 1
         run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step machine
 
       # 011909: a cache of the simulators' device set after a first start, so a later run skips that start's set-up;
@@ -192,13 +192,15 @@ jobs:
       # a step killed at its limit may not have shut its simulators down, so shut them all down before the save;
       # only a device that finished its first start (the wait step passed) is saved, since a saved cache is never replaced
       - name: Shut the simulators down
-        timeout-minutes: 1
+        timeout-minutes: 2
+        id: shutdown
         if: always()
-        run: xcrun simctl shutdown all || true
+        continue-on-error: true
+        run: xcrun simctl shutdown all
 
       - name: Save the simulators
         timeout-minutes: 3
-        if: always() && steps.simcache.outputs.cache-hit != 'true' && steps.booted.outcome == 'success'
+        if: always() && steps.simcache.outputs.cache-hit != 'true' && steps.booted.outcome == 'success' && steps.shutdown.outcome == 'success'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:

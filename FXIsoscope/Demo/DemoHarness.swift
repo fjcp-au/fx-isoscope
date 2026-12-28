@@ -893,8 +893,9 @@ final class DemoHarness: @unchecked Sendable {
   /// (TranscriptFollowUITests: an approval that opens while the user reads up).
   static let askLaterLine = "Push when ready"
   static let askLaterCommand = "git push origin release-1.15"
-  /// Long enough for a UI test to scroll up first.
-  static let askLaterDelay = 8.0
+  /// Long enough for a UI test to scroll up first: on GitHub's 3-CPU runner the typing, the
+  /// send and up to six drags take 20 s (run 52390950804 saw the card open at 8 s).
+  static let askLaterDelay = 25.0
 
   /// MICA works, then sends its call's row and the approval for it, in that order, as MICA
   /// does (fx-agents-arch `2026-12-05-approval-order-design.md`).

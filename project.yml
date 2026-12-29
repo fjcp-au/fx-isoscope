@@ -36,8 +36,8 @@ settings:
     SWIFT_VERSION: "6.0"
     DEVELOPMENT_TEAM: ${FX_DEVELOPMENT_TEAM}
     # The app's own version, independent of the Mac app's since the split.
-    MARKETING_VERSION: "1.235.3"
-    CURRENT_PROJECT_VERSION: "278"
+    MARKETING_VERSION: "1.236.0"
+    CURRENT_PROJECT_VERSION: "279"
 targets:
   FXIsoscope:
     type: application

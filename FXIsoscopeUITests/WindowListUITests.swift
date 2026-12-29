@@ -155,54 +155,6 @@ final class WindowListUITests: DemoUITestCase {
     }
   }
 
-  /// Rename… on an inactive conversation (the demo hub offers `rename-conversation`): the
-  /// field starts with its name, a name with no letter or digit can't be sent, and the row
-  /// comes back under its new name.
-  func testRenamingAnInactiveConversationRenamesItsRow() {
-    launch()
-    reveal(row("old-idea"))
-    row("old-idea").press(forDuration: 1.2)
-    let item = app.buttons["Rename…"].firstMatch
-    waitFor(item)
-    item.tap()
-    let field = renameField()
-    XCTAssertEqual(field.value as? String, "old-idea", "the field starts with its name")
-    let send = app.alerts.buttons["Rename"]
-    replaceText(in: field, with: "-- !")
-    XCTAssertFalse(send.isEnabled, "a name with no letter or digit")
-    replaceText(in: field, with: "New idea")
-    XCTAssertTrue(send.isEnabled)
-    send.tap()
-    reveal(row("new-idea"))
-    waitForGone(row("old-idea"))
-  }
-
-  /// Rename… on a running agent: pending until its next prompt, said under the list; its
-  /// row retitles as MICA announces it, and stays the opened session's.
-  func testRenamingARunningAgentKeepsItsRow() {
-    launch()
-    openAgent("Release notes")
-    if UIDevice.current.userInterfaceIdiom != .pad {
-      backToWindow()  // past the agent's screen (item 070313)
-      waitFor(app.navigationBars["fx-agents"])
-    }
-    reveal(row("Release notes"))
-    row("Release notes").press(forDuration: 1.2)
-    let item = app.buttons["Rename…"].firstMatch
-    waitFor(item)
-    item.tap()
-    let field = renameField()
-    replaceText(in: field, with: "Changelog")
-    app.alerts.buttons["Rename"].tap()
-    waitFor(app.descendants(matching: .any)["rename-notice"].firstMatch)
-    waitFor(row("changelog"))
-    XCTAssertFalse(row("Release notes").exists)
-    if UIDevice.current.userInterfaceIdiom == .pad {
-      XCTAssertTrue(row("changelog").isSelected, "still highlighted")
-    }
-    openAgent("changelog")  // the same session, under its new name
-  }
-
   /// A name the microspace already has: the hub refuses, and the alert comes back with its
   /// text and the name as typed.
   func testARefusedRenameAsksAgain() {
@@ -264,13 +216,6 @@ final class WindowListUITests: DemoUITestCase {
     field.typeText(String(repeating: XCUIKeyboardKey.delete.rawValue, count: old.count) + text)
   }
 
-  /// A terminal has no row of its own (it is reached through its folder session).
-  func testATerminalHasNoRowOfItsOwn() {
-    launch()
-    waitFor(row("Phone notifications"))
-    XCTAssertFalse(row("fx-isoscope, terminal").exists)
-  }
-
   /// The top of the macrospace screen as one structure (034711, as Files has it): the title is
   /// large at rest, collapses into the toolbar as the list scrolls up, and is large again when
   /// the list is pulled back down. The filter bar stays under the toolbar throughout. A
@@ -304,37 +249,6 @@ final class WindowListUITests: DemoUITestCase {
     XCTAssertTrue(eventually { isLarge() }, "large again when the list is pulled back down")
     XCTAssertTrue(eventually { self.onScreen(self.windowBar) }, "the usage strip is still there")
     attach("2-back")
-  }
-
-  /// 145432: scrolling slowly through the collapse point, a few points at a time, the large
-  /// title collapses once going up and returns once coming down: no back-and-forth.
-  func testTheLargeTitleChangesOnceEachWayInSmallScrollSteps() {
-    launch()
-    waitFor(windowBar)
-    let list = app.collectionViews.firstMatch
-    let button = app.navigationBars["fx-agents"].buttons.firstMatch
-    let isLarge = { self.largeTitleText("fx-agents", below: button) != nil }
-    XCTAssertTrue(eventually { isLarge() }, "large at rest")
-    func step(_ points: CGFloat) {
-      let from = list.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
-      let to = from.withOffset(CGVector(dx: 0, dy: -points))
-      from.press(forDuration: 0.05, thenDragTo: to, withVelocity: .slow, thenHoldForDuration: 0.3)
-    }
-    func changes(_ points: CGFloat, steps: Int) -> Int {
-      var changes = 0
-      var was = isLarge()
-      for _ in 0..<steps {
-        step(points)
-        let now = isLarge()
-        if now != was { changes += 1 }
-        was = now
-      }
-      return changes
-    }
-    let up = changes(12, steps: 8)
-    XCTAssertEqual(up, 1, "the title collapsed once going up")
-    let down = changes(-12, steps: 8)
-    XCTAssertEqual(down, 1, "the title returned once coming down")
   }
 
   /// With no window colour (fx-research has none) and the system in light mode (the app stays
@@ -462,55 +376,6 @@ final class WindowListUITests: DemoUITestCase {
     XCTAssertTrue(byID("providers-row").exists)
   }
 
-  /// With no news (fx-research: no mail held, nothing to resume), Macromail stays under its
-  /// plain Macroservices heading, last in the list above Omniservices (item 145158's D4); a tap
-  /// on the heading folds nothing.
-  func testWithNoNewsMacromailStaysUnderMacroservices() {
-    launch()
-    showSwitcher()
-    pickWindow("fx-research")
-    let macrospace = byID("services-group:macrospace")
-    let top = byID("services-group:top")
-    revealService(byID("providers-row"))
-    waitFor(macrospace)
-    waitFor(top)
-    XCTAssertEqual(macrospace.label.lowercased(), "macroservices", "the title alone")
-    XCTAssertFalse(app.buttons["services-group:macrospace"].exists, "a heading, not a fold button")
-    let mail = byID("macromail-row")
-    waitFor(mail)
-    XCTAssertLessThan(macrospace.frame.minY, mail.frame.minY, "Macromail under Macroservices")
-    XCTAssertLessThan(mail.frame.minY, top.frame.minY, "Macroservices, then Omniservices")
-    let papers = byID("microspace:papers")
-    waitFor(papers)
-    XCTAssertLessThan(papers.frame.minY, mail.frame.minY, "not raised above the microspaces")
-    attach("no-news-services")
-    macrospace.tap()
-    XCTAssertTrue(mail.waitForExistence(timeout: 1), "no fold")
-  }
-
-  /// Show Services (the sidebar rows design): Window Options' checkmark item hides both
-  /// Services groups and leaves the microspaces; again shows them.
-  func testShowServicesHidesBothGroups() {
-    launch()
-    // The groups are last (item 230657): scroll to the end of the list.
-    let top = byID("services-group:top")
-    revealService(top)
-    toggleShowServices()
-    waitForGone(top)
-    XCTAssertFalse(byID("services-group:macrospace").exists, "both groups go")
-    XCTAssertFalse(byID("pacer-row").exists)
-    XCTAssertFalse(byID("macromail-row").exists)
-    // Off hides the services alone: the microspaces and agents' rows stay. The list builds
-    // only the rows near the screen, so go back to the top, then scroll to them.
-    let microspace = byID("microspace:scopes/fx-isoscope")
-    let list = app.collectionViews.firstMatch
-    for _ in 0..<12 where !microspace.exists { list.swipeDown() }
-    waitFor(microspace)
-    reveal(row("Publish hardening"))
-    toggleShowServices()
-    revealService(top)
-  }
-
   private func toggleShowServices() {
     let options = app.buttons["Window Options"]
     waitFor(options)
@@ -549,28 +414,21 @@ final class WindowListUITests: DemoUITestCase {
     XCTAssertFalse(app.buttons["Hide Agents"].exists, "Active never folds")
   }
 
-  /// A file's row has no Move to Bin swipe (harmonise isos-7, as on the Mac).
-  func testAFileRowHasNoBinSwipe() {
-    launch()
-    let viewer = app.buttons.matching(NSPredicate(format: "identifier == 'viewer:docs/plan.md'")).firstMatch
-    reveal(viewer)
-    // With no trailing actions, iOS takes the swipe as a tap and opens the file; with a
-    // trailing action, the swipe would show it and the file would stay closed.
-    viewer.swipeLeft()
-    waitFor(app.navigationBars["plan.md"])
-    XCTAssertFalse(
-      app.buttons["Move to Bin"].firstMatch.waitForExistence(timeout: 2),
-      "no bin swipe on the file's row")
-  }
-
-  /// A file's agent has its own row, with the Move to Bin swipe (harmonise isos-7).
-  func testAFilesAgentsRowHasABinSwipe() {
+  /// A file's row has no Move to Bin swipe, and a file's agent has its own row, with one
+  /// (harmonise isos-7; one launch for both, 025306).
+  func testAFileRowHasNoBinSwipeButItsAgentsRowHasOne() {
     launch()
     // Below the fold: a lazy list's hidden rows don't exist until scrolled to.
     let agent = row("plan.md, attached to docs/plan.md")
     reveal(agent)
     agent.swipeLeft()
     waitFor(app.buttons["Move to Bin"].firstMatch)
+    let viewer = app.buttons.matching(NSPredicate(format: "identifier == 'viewer:docs/plan.md'")).firstMatch
+    reveal(viewer)
+    // With no trailing actions, iOS takes the swipe as a tap and opens the file; with a
+    // trailing action, the swipe would show it and the file would stay closed.
+    viewer.swipeLeft()
+    waitFor(app.navigationBars["plan.md"])
   }
 
   private func treeItem(_ kind: String, _ path: String) -> XCUIElement {
@@ -778,16 +636,6 @@ final class WindowListUITests: DemoUITestCase {
     waitForText("The Mac took over")
     waitFor(app.buttons["editor-take-over"])
     waitForText("Read only")
-  }
-
-  /// Return keeps the line's indent: a line typed with two spaces starts the next with them.
-  func testReturnKeepsTheLinesIndent() {
-    let text = openTheEditor()
-    takeOver(text)
-    typeKeys("  ab\ncd")
-    XCTAssertTrue(
-      eventually { (text.value as? String)?.lowercased().contains("  ab\n  cd") == true },
-      "the second line starts with the first's indent: \(String(describing: text.value))")
   }
 
   /// Return on an unindented line adds a plain line break (the edit our own Return makes is

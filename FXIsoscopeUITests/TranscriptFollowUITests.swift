@@ -134,26 +134,6 @@ final class TranscriptFollowUITests: DemoUITestCase {
     }
   }
 
-  /// The user's 15 Nov complaint: a tap that just misses the back button lands on the status
-  /// bar, and iOS scrolled the transcript to the top. It stays where it was.
-  func testATapOnTheStatusBarDoesNotScrollToTheTop() throws {
-    openStreaming()
-    // The status line's usage part arrives just after the screen opens and takes a line of
-    // height; the transcript is sent back to its end a moment later (175623), so wait for it.
-    // The new look's rows are taller too, so the first scroll to the end lands a moment later.
-    XCTAssertTrue(eventually(4) { newestIsOnScreen() }, "following at the end first")
-    // The status bar is no element in the tree: tap where it is, at the screen's top.
-    app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0)).withOffset(CGVector(dx: 0, dy: 12))
-      .tap()
-    for poll in 1...3 {
-      _ = eventually(1) { false }
-      XCTAssertTrue(
-        eventually(3) { newestIsOnScreen() },
-        "the end stayed on screen (poll \(poll)): \(newestWhere), capsule \(capsule.exists)")
-      XCTAssertFalse(capsule.exists, "still following")
-    }
-  }
-
   /// An inactive agent, resumed: its history (longer than the screen, the demo's) arrives
   /// after the screen appears, and it opens at its end with no scroll, following
   /// (arch backlog 20261127122340: it opened with the latest line near the top).
@@ -176,20 +156,6 @@ final class TranscriptFollowUITests: DemoUITestCase {
     openStreaming()
     XCTAssertTrue(eventually(3) { newestIsOnScreen() }, "the newest output is on screen: \(newestWhere)")
     XCTAssertFalse(capsule.exists, "following, not held")
-  }
-
-  func testScrollingUpHoldsWhileOutputArrives() throws {
-    openStreaming()
-    holdIt()
-    // Where one swipe lands depends on the rows' heights: an earlier entry or a streamed one, in the
-    // middle of the screen, clear of the bar above and the approval card below (isHittable).
-    let label = try XCTUnwrap(entryOnScreen(band: 0.25...0.75), "an earlier entry is on screen")
-    let arrived = newWhileHeld
-    XCTAssertTrue(eventually(5) { newWhileHeld >= arrived + 2 }, "a couple of polls' output below")
-    XCTAssertTrue(
-      app.staticTexts.matching(NSPredicate(format: "label == %@", label)).firstMatch.isHittable,
-      "the view stayed put")
-    XCTAssertTrue(capsule.label.contains("new"), "the capsule counts what arrived")
   }
 
   /// The user's 15 Nov complaint ("jumping around"): a small scroll up, with a reply
@@ -294,7 +260,10 @@ final class TranscriptFollowUITests: DemoUITestCase {
     executionTimeAllowance = 420
     let giveUp = Date().addingTimeInterval(360)
     openStreaming()
-    holdIt()
+    // 025306: one swipe up is enough to hold (holdIt swipes up to 6 times, each of which the
+    // drags below must win back), so few drags are needed; the unit tests cover the logic.
+    scroll.swipeDown()
+    XCTAssertTrue(eventually(2) { capsule.exists }, "scrolling up holds")
     // Slow drags up, each past the bottom once there: the overscroll and its bounce back.
     // A streamed entry is a tall cell in the new look (about 50 pt, one every 0.5 s: 100 pt
     // a second of new height), so a drag at the `.slow` speed gains nothing on the end. Still

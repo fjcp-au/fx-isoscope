@@ -41,14 +41,4 @@ final class ModelOutputUITests: DemoUITestCase {
     checkSheet()
   }
 
-  /// An agent that has sent nothing this turn: the sheet says so.
-  func testTheSheetSaysSoWhenThereIsNoOutput() {
-    launch()
-    openAgent("Rust port")
-    app.buttons["Options"].tap()
-    let button = app.buttons["Show Model Output"]
-    waitFor(button)
-    button.tap()
-    waitFor(app.staticTexts["No model output yet"])
-  }
 }

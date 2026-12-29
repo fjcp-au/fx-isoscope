@@ -4,8 +4,8 @@
   "lanes": [
     {"name": "lane-1", "classes": ["WindowListUITests", "ShownCardUITests", "RowIconsUITests", "StreamLoadUITests"]},
     {"name": "lane-2", "classes": ["TranscriptFollowUITests", "ProgressUITests", "ReminderUITests", "NewMicrospaceUITests", "AgentColorUITests", "ProvidersUITests", "UsageStripUITests", "OpenBackRoundsUITests"]},
-    {"name": "lane-3", "classes": ["AgentUITests", "OneLevelUITests", "NanoUITests", "AuditUITests", "RowAlignmentUITests", "StatesUITests"]},
-    {"name": "lane-4", "classes": ["FXIsoscopeUITests", "TerminalViewerUITests", "NotificationTapUITests", "ToolCallUITests", "MacromailUITests", "MenuAndHeadingUITests", "NewLookUITests", "ModelOutputUITests", "DrillDownBackUITests", "AppearanceUITests"]},
+    {"name": "lane-3", "classes": ["AgentUITests", "OneLevelUITests", "AuditUITests", "RowAlignmentUITests", "StatesUITests"]},
+    {"name": "lane-4", "classes": ["FXIsoscopeUITests", "NanoUITests", "TerminalViewerUITests", "NotificationTapUITests", "ToolCallUITests", "MacromailUITests", "MenuAndHeadingUITests", "NewLookUITests", "ModelOutputUITests", "DrillDownBackUITests", "AppearanceUITests"]},
     {"name": "lane-5", "unit": true, "ipad": true}
   ]
 }

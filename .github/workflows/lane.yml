@@ -143,7 +143,7 @@ jobs:
 
       # 020350: run 52360933201 (ipad) still had a load of 614 at its first test after the simulator's own jobs were
       # stripped: the biggest users left were the simulator's diagnosticd and apsd, the host's diagnosticd, spindump and
-      # ReportCrash. Stop what the tests do not use, print what was stopped, then wait (up to 3 min) for the load to fall.
+      # ReportCrash. Stop what the tests do not use, print what was stopped, then wait (up to 2 min) for the CPU to go idle (022422).
       # Every call may fail, none changes the result.
       - name: Calm the host and the simulator before the tests
         timeout-minutes: 6
@@ -175,12 +175,16 @@ jobs:
               echo "simulator service $service: stopped"
             done
           fi
-          for i in $(seq 1 18); do
-            load=$(sysctl -n vm.loadavg | awk '{print int($2)}')
-            echo "wait $i: load $load, simulator processes $(ps -Ao comm | grep -c CoreSimulator/Profiles || true)"
-            [ "$load" -lt 30 ] && break
+          # 022422: the load average lags (the 5-minute figure took minutes to fall), so wait on the CPU's idle share,
+          # read now from top's second sample, and stop after two calm samples in a row or 2 min.
+          calm=0
+          for i in $(seq 1 24); do
+            idle=$(top -l 2 -s 1 -n 0 | grep "CPU usage" | tail -n 1 | sed -E 's/.* ([0-9]+)\.[0-9]+% idle.*/\1/')
+            echo "wait $i: cpu idle ${idle:-?}%, load $(sysctl -n vm.loadavg), simulator processes $(ps -Ao comm | grep -c CoreSimulator/Profiles || true)"
+            if [ -n "$idle" ] && [ "$idle" -ge 70 ] 2>/dev/null; then calm=$((calm + 1)); else calm=0; fi
+            [ "$calm" -ge 2 ] && break
             sudo -n pkill -9 -x spindump || true
-            sleep 10
+            sleep 4
           done
           echo "load after: $(sysctl -n vm.loadavg)"
           ps -Ao pid,pcpu,rss,comm -r | head -n 25 | cut -c1-200

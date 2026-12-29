@@ -39,7 +39,7 @@ Tests run on the simulator: `xcodebuild test -project FXIsoscope.xcodeproj -sche
 
 ## Releases
 
-A release is the tag alone: the development-signed `FXIsoscope-<version>-<build>.ipa` stays on the laptop that built it, in `tmp/ipa/<version>/`, because its provisioning profile lists the family's device ids and the repo is public. The work laptop is given the IPA's path (`fx-agents-install --serve-iphone`). The steps are under "Releasing" in `docs/technical-design.md`.
+A release is the tag alone: the development-signed `FXIsoscope-<version>-<build>.ipa` stays on the laptop that built it, in `tmp/ipa/<version>/`, because its provisioning profile lists the family's device ids and the repo is public. This laptop serves it with `fx-agents-install --serve-iphone <path>` (or `--usb-iphone <path>`). The steps are under "Releasing" in `docs/technical-design.md`.
 
 
 ## Licence

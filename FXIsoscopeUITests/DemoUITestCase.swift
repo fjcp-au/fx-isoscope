@@ -32,8 +32,10 @@ class DemoUITestCase: XCTestCase {
     addUIInterruptionMonitor(withDescription: "notifications") { alert in
       let allow = alert.buttons["Allow"]
       guard allow.exists else { return false }
+      // The label first: the alert is gone once Allow is tapped, and reading it then fails.
+      let label = alert.label
       allow.tap()
-      print("ALERT 090615: answered \(alert.label)")
+      print("ALERT 090615: answered \(label)")
       return true
     }
   }

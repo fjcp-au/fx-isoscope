@@ -27,6 +27,38 @@ class DemoUITestCase: XCTestCase {
   override func setUp() async throws {
     continueAfterFailure = false
     app = Self.sharedApp
+    // Answers iOS's "Allow notifications" alert (090615). Once per test, here and not in
+    // `launch`, which some tests call twice. XCTest calls it on a tap while an alert is up.
+    addUIInterruptionMonitor(withDescription: "notifications") { alert in
+      let allow = alert.buttons["Allow"]
+      guard allow.exists else { return false }
+      // The label first: the alert is gone once Allow is tapped, and reading it then fails.
+      let label = alert.label
+      allow.tap()
+      print("ALERT 090615: answered \(label)")
+      return true
+    }
+  }
+
+  /// The system alerts over the app, which a query finds without activating anything.
+  private var springboardAlerts: XCUIElementQuery {
+    XCUIApplication(bundleIdentifier: "com.apple.springboard").alerts
+  }
+
+  /// Lets the interruption monitor answer a system alert (090615). Waits up to `wait` s for
+  /// one; with none, taps nothing. With one, taps a spot that does nothing in the app (the
+  /// navigation bar's title, else the top middle), which is what makes XCTest call the
+  /// monitor. Searching for the alert's button through SpringBoard instead failed to
+  /// activate it, left the alert up, and failed every later test.
+  func answerAlert(wait: TimeInterval = 6) {
+    let alerts = springboardAlerts
+    guard alerts.firstMatch.waitForExistence(timeout: wait) else { return }
+    let bar = app.navigationBars.firstMatch
+    let spot =
+      bar.exists
+      ? bar.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+      : app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.05))
+    spot.tap()
   }
 
   /// Starts the app in a demo scenario (`DemoScenario`): "1" is the standard set of
@@ -59,7 +91,7 @@ class DemoUITestCase: XCTestCase {
     if Self.generation == 0 { Self.launchedBefore = true }
     // The new root's mark: nothing the last test left on screen is taken for this one's.
     let mark = generationMark
-    var shown = eventually(nil, { mark.exists })
+    guard var shown = markOrAlert(mark) else { return }
     if !shown && firstLaunch {
       // A workaround until 073625's cause is found. What the runs show (regression run
       // 071628): the process's first launch can find a copy of the app already running,
@@ -69,10 +101,29 @@ class DemoUITestCase: XCTestCase {
       print("DIAG 073625: launching again")
       app.terminate()
       app.launch()
-      shown = eventually(nil, { mark.exists })
+      guard let again = markOrAlert(mark) else { return }
+      shown = again
     }
     if !shown { logMissingMark() }
     XCTAssertTrue(shown, "never appeared: \(mark)")
+  }
+
+  /// Waits for the new root's mark, or for a system alert (090615). An alert gets answered
+  /// at once and the mark waited for again, briefly. Returns whether the mark showed; nil
+  /// when an alert still covers the app, which it has failed the test for, naming it, so
+  /// no later test waits out its 25 s.
+  private func markOrAlert(_ mark: XCUIElement) -> Bool? {
+    let alert = springboardAlerts.firstMatch
+    _ = eventually(nil, { mark.exists || alert.exists })
+    if mark.exists { return true }
+    guard alert.exists else { return false }
+    answerAlert(wait: 0)
+    if eventually(10, { mark.exists }) { return true }
+    if alert.exists {
+      XCTFail("a system alert covers the app: \(alert.label)")
+      return nil
+    }
+    return false
   }
 
   /// TEMPORARY diagnostic (item 073625): the first launch's mark sometimes never appears,

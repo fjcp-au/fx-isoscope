@@ -418,17 +418,19 @@ final class WindowListUITests: DemoUITestCase {
   /// (harmonise isos-7; one launch for both, 025306).
   func testAFileRowHasNoBinSwipeButItsAgentsRowHasOne() {
     launch()
-    // Below the fold: a lazy list's hidden rows don't exist until scrolled to.
-    let agent = row("plan.md, attached to docs/plan.md")
-    reveal(agent)
-    agent.swipeLeft()
-    waitFor(app.buttons["Move to Bin"].firstMatch)
     let viewer = app.buttons.matching(NSPredicate(format: "identifier == 'viewer:docs/plan.md'")).firstMatch
     reveal(viewer)
     // With no trailing actions, iOS takes the swipe as a tap and opens the file; with a
     // trailing action, the swipe would show it and the file would stay closed.
     viewer.swipeLeft()
     waitFor(app.navigationBars["plan.md"])
+    // Back to the list first: a row left swiped open would take the next touch to close it.
+    backToWindow()
+    // Below the fold: a lazy list's hidden rows don't exist until scrolled to.
+    let agent = row("plan.md, attached to docs/plan.md")
+    reveal(agent)
+    agent.swipeLeft()
+    waitFor(app.buttons["Move to Bin"].firstMatch)
   }
 
   private func treeItem(_ kind: String, _ path: String) -> XCUIElement {
@@ -636,17 +638,6 @@ final class WindowListUITests: DemoUITestCase {
     waitForText("The Mac took over")
     waitFor(app.buttons["editor-take-over"])
     waitForText("Read only")
-  }
-
-  /// Return on an unindented line adds a plain line break (the edit our own Return makes is
-  /// the same "\n" the text view asked about, and must not be taken for the keystroke again).
-  func testReturnOnAnUnindentedLineBreaksOnce() {
-    let text = openTheEditor()
-    takeOver(text)
-    typeKeys("ab\ncd")
-    XCTAssertTrue(
-      eventually { (text.value as? String)?.lowercased().contains("ab\ncd") == true },
-      "one line break, no indent: \(String(describing: text.value))")
   }
 
   /// The disk changing under the phone's edits (the demo's file does when the text holds

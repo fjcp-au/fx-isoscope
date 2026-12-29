@@ -8,8 +8,7 @@ final class AgentUITests: DemoUITestCase {
 
   /// A minute a test, the shortest allowance that changes anything (it rounds up to whole
   /// minutes): a late flake hit the run's 2-minute one, waiting out a tap on a hung app
-  /// (arch backlog 20261201104325). The taken-back-line test is the one long chain (49 s
-  /// alone, over the minute on a loaded Mac, regression round 2), so it gets 3 minutes.
+  /// (arch backlog 20261201104325).
   override func setUp() async throws {
     try await super.setUp()
     executionTimeAllowance = 60
@@ -199,8 +198,6 @@ final class AgentUITests: DemoUITestCase {
     waitForGone(queued)
   }
 
-  // The user, 14 Nov: text taken back and sent again came back into the field each time he
-  // returned to the session (its kept watch's old `recalled` applied again).
   // 175627: the demo answers a queue late; the text leaves the field and shows as a sending
   // chip at once, and the queued line takes its place at the first summary after the reply.
   func testAQueuedSendShowsAsASendingChipAtOnce() {

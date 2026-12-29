@@ -4,6 +4,7 @@ import MacroHarness
 import MacsSharedCore
 import MicroProtocol
 import Testing
+import UIKit
 
 @testable import FXIsoscope
 
@@ -179,6 +180,26 @@ struct PhoneEditorWriterTests {
   @Test func returnOnAnUnindentedLineAddsNothing() {
     let edit = EditorTextEdits.newline(Self.text as NSString, NSRange(location: 7, length: 0))
     #expect(edit.text == "\n")
+  }
+
+  /// The text view's own wiring (025306, moved from a screen test): Return on an unindented line
+  /// is our own "\n" edit, and the text view asks the delegate about it again; it must not be taken
+  /// for the keystroke a second time.
+  @Test func returnOnAnUnindentedLineBreaksOnceInTheTextView() throws {
+    let (document, _) = try writerDocument()
+    let controller = EditorTextController()
+    let view = controller.makeView(document: document, path: "docs/notes.md")
+    let window = UIWindow(windowScene: try HostedScene.scene())
+    window.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
+    window.rootViewController = UIViewController()
+    window.makeKeyAndVisible()
+    view.frame = window.bounds
+    window.rootViewController?.view.addSubview(view)
+    #expect(view.isEditable, "the writer's text takes edits")
+    view.textSelection = NSRange(location: 0, length: 0)
+    view.insertText("\n")
+    #expect(view.text == "\n" + Self.text, "one line break, no indent: \(String(describing: view.text))")
+    view.removeFromSuperview()
   }
 
   // MARK: Invisible characters

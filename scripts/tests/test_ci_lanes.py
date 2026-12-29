@@ -82,6 +82,13 @@ class TestPlan:
         assert plan("all", IPAD).lanes[0]["boot"] == "ipad"
         assert plan("all", f"FXIsoscopeUITests/{IPAD}").lanes[0]["boot"] == "ipad"
 
+    def test_a_single_ipad_test_boots_the_ipad(self) -> None:
+        assert plan("all", f"FXIsoscopeUITests/{IPAD}/testX").lanes[0]["boot"] == "ipad"
+
+    def test_the_ipad_class_name_is_the_one_xcode_test_uses(self) -> None:
+        source = (ROOT / ".microspace" / "reported-scripts" / "xcode-test.py").read_text(encoding="utf-8")
+        assert f'"{IPAD}"' in source and LANES.IPAD_CLASS == IPAD
+
     def test_a_ui_filter_boots_the_iphone(self) -> None:
         assert plan("all", "FXIsoscopeUITests/AgentUITests").lanes[0]["boot"] == "ui-1"
 

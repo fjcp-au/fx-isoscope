@@ -210,6 +210,14 @@ QUIET_SERVICES:  tuple[str, ...]     = ("com.apple.amsengagementd", "com.apple.p
                                         "com.apple.amsondevicestoraged", "com.apple.passd",
                                         "com.apple.mediaanalysisd", "com.apple.photoanalysisd")
 QUIET_TIMEOUT:   int                 = 20
+# 022421: services no isoscope suite uses (none of them the app's Live Activities, widget, maps, location or geocoding),
+# written into the disabled.plist before the boot for every suite, UI and iPad too; a label the runtime lacks is harmless.
+# The first run's `phase:` line and process count show whether one was needed after all.
+QUIET_BEFORE_BOOT: tuple[str, ...]   = ("com.apple.maild", "com.apple.mobilemail", "com.apple.healthd",
+                                        "com.apple.siriactionsd", "com.apple.siriinferenced",
+                                        "com.apple.ScreenTimeAgent", "com.apple.calaccessd", "com.apple.parsecd",
+                                        "com.apple.spotlightknowledged", "com.apple.passbook.PassbookUIService",
+                                        "com.apple.familycircled", "com.apple.BackgroundShortcutRunner")
 # the runner's kept log of run 52258386690 (011909) shows about 100 iOS simulator processes of 100 to 380 MB each: the
 # calendar, health, fitness, mail, widget, Siri, Screen Time, maps and location services, and the simulator's Spotlight.
 # The unit tests host the app alone, so for the unit suite every launchd job of the simulator whose label holds one of
@@ -1280,7 +1288,7 @@ def disable_before_boot(udid: UDID) -> str:
     no process, where a switch-off after the boot comes after each one has started. Nothing here may fail the run.
     """
     plist = DEVICES_DIR / udid / DISABLED_PLIST
-    labels = (POSTERBOARD, *QUIET_SERVICES)
+    labels = (POSTERBOARD, *QUIET_SERVICES, *QUIET_BEFORE_BOOT)
     try:
         current = plistlib.loads(plist.read_bytes()) if plist.is_file() else {}
         plist.parent.mkdir(parents=True, exist_ok=True)

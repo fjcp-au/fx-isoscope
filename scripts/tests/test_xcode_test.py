@@ -2503,7 +2503,7 @@ class TestBeforeTheBoot:
         monkeypatch.setattr(script, "booted", lambda: {})
         monkeypatch.setattr(script, "simctl", lambda *args: events.append(" ".join(args)) or "")
         assert script.start_boot("iPhone 18 Pro") == 0
-        assert script.disabled_labels("U1") == {script.POSTERBOARD, *script.QUIET_SERVICES}
+        assert script.disabled_labels("U1") == {script.POSTERBOARD, *script.QUIET_SERVICES, *script.QUIET_BEFORE_BOOT}
         assert events == ["boot U1"]
         assert "written into the device's disabled.plist before its boot" in capsys.readouterr().out
 
@@ -2534,6 +2534,11 @@ class TestBeforeTheBoot:
         script.quiet_services("iPhone 18 Pro", time.perf_counter() + 1000)
         assert calls == []
         assert f"{len(script.QUIET_SERVICES)} services were off before the boot" in capsys.readouterr().out
+
+    def test_the_services_off_before_every_boot_never_hold_a_kept_word(self, script: ModuleType) -> None:
+        assert script.QUIET_BEFORE_BOOT
+        assert not [label for label in script.QUIET_BEFORE_BOOT
+                    if any(word in label.lower() for word in script.QUIET_KEEP)]
 
     def test_sleepd_and_assistantd_are_never_removed(self, script: ModuleType) -> None:
         listing = "\n".join(f"-\t0\t{label}" for label in

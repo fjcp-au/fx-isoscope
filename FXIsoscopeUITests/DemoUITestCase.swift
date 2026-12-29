@@ -546,6 +546,7 @@ class DemoUITestCase: XCTestCase {
       case " ":
         guard tapWhenHittable(app.keys["space"]) else { return }
       case "-":
+        dismissSlideToTypeTip()
         if app.keys["-"].exists {
           app.keys["-"].tap()
         } else {
@@ -562,13 +563,29 @@ class DemoUITestCase: XCTestCase {
     }
   }
 
+  /// A simulator that has never been typed on shows iOS's one-time "Slide to Type" tip over the
+  /// keyboard after the first key ("Speed up your typing by sliding your finger across the letters",
+  /// with a Continue button): every later key is out of reach until it is dismissed. That was the
+  /// 020350 typing failure, seen in the element tree of run 52463976051 on a fresh simulator.
+  private func dismissSlideToTypeTip() {
+    let tip = app.staticTexts.containing(
+      NSPredicate(format: "label CONTAINS 'sliding your finger across the letters'")
+    ).firstMatch
+    guard tip.exists else { return }
+    let proceed = app.buttons["Continue"]
+    if proceed.exists { proceed.tap() }
+  }
+
   /// Taps a key once it can be hit. On GitHub's slow runner the keyboard went out of reach
   /// right after the first key ("Computed hit point {-1, -1}") and the rest of the word went
   /// nowhere; the app raises it again a moment later, so the key is waited for, and a keyboard
   /// that never comes back fails the test at once, with the screen and the element tree
   /// attached (a hang until the test's time allowance said nothing about why).
   private func tapWhenHittable(_ key: XCUIElement) -> Bool {
-    let reachable = eventually { key.exists && key.isHittable }
+    let reachable = eventually {
+      dismissSlideToTypeTip()
+      return key.exists && key.isHittable
+    }
     guard reachable else {
       let shot = XCTAttachment(screenshot: app.screenshot())
       shot.name = "key not hittable: screen"

@@ -21,26 +21,38 @@ final class AuditUITests: DemoUITestCase {
     app.descendants(matching: .any)[identifier]
   }
 
+  /// An entry of the demo's log, waited for up to 90 s: the page comes from the audit
+  /// session after the list opens, and on GitHub's slow runner it did not show within the
+  /// usual wait in three of ten tests (a different three each run; entries 3, 10, 11).
+  private func waitForEntry(
+    _ seq: Int, file: StaticString = #filePath, line: UInt = #line
+  ) {
+    let entry = byID("audit-entry-\(seq)")
+    XCTAssertTrue(
+      eventually(90) { entry.exists }, "never appeared: \(entry)", file: file, line: line)
+  }
+
   private func openAudit(all: Bool = false, scenario: String = "1") {
+    executionTimeAllowance = 300  // a launch of 20 s and an entry's wait of up to 90 s
     launch(scenario, fresh: true)
     revealService(byID("audit-row"))
     byID("audit-row").tap()
     waitFor(app.navigationBars["Auditor"])
     waitFor(byID("audit-list"))
     guard all else { return }
-    waitFor(byID("audit-entry-11"))
+    waitForEntry(11)
     byID("audit-preset-all").tap()
-    waitFor(byID("audit-entry-9"))
+    waitForEntry(9)
   }
 
   func testTheTrailOpensOnActionsWithoutTheRoutineCalls() {
     openAudit()
-    waitFor(byID("audit-entry-10"))
+    waitForEntry(10)
     XCTAssertTrue(byID("audit-preset-actions").isSelected, "Actions is the default")
     XCTAssertFalse(byID("audit-entry-9").exists, "a sandboxed write is routine")
     XCTAssertTrue(byID("audit-preset-security").exists, "Security is offered")
     byID("audit-preset-all").tap()
-    waitFor(byID("audit-entry-9"))
+    waitForEntry(9)
   }
 
   func testTheRowSaysWhatIsUnseenAndOpeningItClearsIt() {
@@ -54,7 +66,7 @@ final class AuditUITests: DemoUITestCase {
     XCTAssertFalse(byID("reports-row").exists, "Reports is gone")
     XCTAssertFalse(app.staticTexts["Reports"].exists, "Reports is gone")
     row.tap()
-    waitFor(byID("audit-entry-11"))
+    waitForEntry(11)
     // This visit keeps its bold: the rows after the mark read as new.
     XCTAssertTrue(byID("audit-entry-11").value as? String == "new", "\(String(describing: byID("audit-entry-11").value))")
     app.navigationBars.buttons.element(boundBy: 0).tap()
@@ -87,7 +99,7 @@ final class AuditUITests: DemoUITestCase {
   /// `git status` (2) doesn't (091434).
   func testOnlyAnUnsandboxedCallIsMarked() {
     openAudit(all: true)
-    waitFor(byID("audit-entry-6"))
+    waitForEntry(6)
     XCTAssertTrue(byID("audit-entry-6").label.contains("Unsandboxed"), byID("audit-entry-6").label)
     // The sandboxed call sits near the bottom of a lazy list: scroll it into being first.
     let sandboxed = byID("audit-entry-2")
@@ -99,7 +111,7 @@ final class AuditUITests: DemoUITestCase {
   func testANotificationRowSaysHowItEndedAndLeadsToItsCall() {
     openAudit()
     let notification = byID("audit-entry-3")
-    waitFor(notification)
+    waitForEntry(3)
     XCTAssertTrue(notification.label.contains("Approval: run-shell-unsandboxed"), notification.label)
     XCTAssertTrue(notification.label.contains("Approved on the iPhone"), notification.label)
     XCTAssertTrue(byID("audit-entry-6").label.contains("Notified"), byID("audit-entry-6").label)
@@ -112,19 +124,19 @@ final class AuditUITests: DemoUITestCase {
 
   func testAPresetShowsItsKinds() {
     openAudit()
-    waitFor(byID("audit-entry-11"))
+    waitForEntry(11)
     let preset = byID("audit-preset-notifications")
     waitFor(preset)
     preset.tap()
-    waitFor(byID("audit-entry-3"))
+    waitForEntry(3)
     waitForGone(byID("audit-entry-10"))
     byID("audit-preset-all").tap()
-    waitFor(byID("audit-entry-10"))
+    waitForEntry(10)
   }
 
   func testARedactedValueReadsAsItsLength() {
     openAudit(all: true)
-    waitFor(byID("audit-entry-9"))
+    waitForEntry(9)
     byID("audit-entry-9").tap()
     waitFor(byID("audit-detail"))
     let content = byID("audit-field-9-args.content")
@@ -192,7 +204,7 @@ final class AuditUITests: DemoUITestCase {
 
   func testTheFilterNarrowsTheList() {
     openAudit()
-    waitFor(byID("audit-entry-10"))
+    waitForEntry(10)
     byID("audit-filter").tap()
     waitFor(byID("audit-filter-done"))
     let mail = byID("audit-choice-mail")
@@ -200,7 +212,7 @@ final class AuditUITests: DemoUITestCase {
     waitFor(mail)
     mail.tap()
     byID("audit-filter-done").tap()
-    waitFor(byID("audit-entry-10"))
+    waitForEntry(10)
     waitForGone(byID("audit-entry-9"))
   }
 }

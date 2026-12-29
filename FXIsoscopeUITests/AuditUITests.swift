@@ -28,8 +28,15 @@ final class AuditUITests: DemoUITestCase {
     _ seq: Int, file: StaticString = #filePath, line: UInt = #line
   ) {
     let entry = byID("audit-entry-\(seq)")
-    XCTAssertTrue(
-      eventually(90) { entry.exists }, "never appeared: \(entry)", file: file, line: line)
+    let start = Date.now
+    let found = eventually(90) { entry.exists }
+    // How late the page came, kept with the result: it tells a slow runner from a lost page.
+    let late = XCTAttachment(
+      string: String(format: "audit-entry-%d: %@ after %.1f s", seq, found ? "shown" : "never shown", Date.now.timeIntervalSince(start)))
+    late.name = "entry wait"
+    late.lifetime = .keepAlways
+    add(late)
+    XCTAssertTrue(found, "never appeared: \(entry)", file: file, line: line)
   }
 
   private func openAudit(all: Bool = false, scenario: String = "1") {
@@ -59,10 +66,12 @@ final class AuditUITests: DemoUITestCase {
     launch(fresh: true)
     let row = byID("audit-row")
     revealService(row)
-    // The count comes with the audit session's attach, a moment after the row.
+    // The count comes with the audit session's attach, a moment after the row (on GitHub's
+    // slow runner, the attach took over 5 s in one run of ten).
+    executionTimeAllowance = 300
     let unseen = NSPredicate(format: "label CONTAINS 'Auditor, Intact, 2 unseen'")
     expectation(for: unseen, evaluatedWith: row)
-    waitForExpectations(timeout: 5)
+    waitForExpectations(timeout: 90)
     XCTAssertFalse(byID("reports-row").exists, "Reports is gone")
     XCTAssertFalse(app.staticTexts["Reports"].exists, "Reports is gone")
     row.tap()

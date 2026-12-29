@@ -89,7 +89,7 @@ class DemoUITestCase: XCTestCase {
     if Self.generation == 0 { Self.launchedBefore = true }
     // The new root's mark: nothing the last test left on screen is taken for this one's.
     let mark = generationMark
-    var shown = eventually(nil, { mark.exists })
+    guard var shown = markOrAlert(mark) else { return }
     if !shown && firstLaunch {
       // A workaround until 073625's cause is found. What the runs show (regression run
       // 071628): the process's first launch can find a copy of the app already running,
@@ -99,18 +99,29 @@ class DemoUITestCase: XCTestCase {
       print("DIAG 073625: launching again")
       app.terminate()
       app.launch()
-      shown = eventually(nil, { mark.exists })
+      guard let again = markOrAlert(mark) else { return }
+      shown = again
     }
     if !shown { logMissingMark() }
-    // Fail at once, naming it, when an alert still covers the app: otherwise each later
-    // test waits out its 25 s (090615).
-    answerAlert(wait: 0)
-    let covering = springboardAlerts.firstMatch
-    if covering.exists {
-      XCTFail("a system alert covers the app: \(covering.label)")
-      return
-    }
     XCTAssertTrue(shown, "never appeared: \(mark)")
+  }
+
+  /// Waits for the new root's mark, or for a system alert (090615). An alert gets answered
+  /// at once and the mark waited for again, briefly. Returns whether the mark showed; nil
+  /// when an alert still covers the app, which it has failed the test for, naming it, so
+  /// no later test waits out its 25 s.
+  private func markOrAlert(_ mark: XCUIElement) -> Bool? {
+    let alert = springboardAlerts.firstMatch
+    _ = eventually(nil, { mark.exists || alert.exists })
+    if mark.exists { return true }
+    guard alert.exists else { return false }
+    answerAlert(wait: 0)
+    if eventually(10, { mark.exists }) { return true }
+    if alert.exists {
+      XCTFail("a system alert covers the app: \(alert.label)")
+      return nil
+    }
+    return false
   }
 
   /// TEMPORARY diagnostic (item 073625): the first launch's mark sometimes never appears,

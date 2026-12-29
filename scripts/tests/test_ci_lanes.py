@@ -78,6 +78,11 @@ class TestPlan:
         assert result.build_only == "FXIsoscopeUITests/AgentUITests,FXIsoscopeUITests/StatesUITests"
         assert result.lanes[0]["boot"] == "ui-1"
 
+    def test_a_class_and_test_name_gets_the_ui_target_and_a_whole_name_is_kept(self) -> None:
+        result = plan("all", "WindowListUITests/testX,FXIsoscopeUITests/AgentUITests/testY,FXIsoscopeTests/Z")
+        assert result.build_only == ("FXIsoscopeUITests/WindowListUITests/testX,"
+                                     "FXIsoscopeUITests/AgentUITests/testY,FXIsoscopeTests/Z")
+
     def test_an_ipad_filter_boots_the_ipad(self) -> None:
         assert plan("all", IPAD).lanes[0]["boot"] == "ipad"
         assert plan("all", f"FXIsoscopeUITests/{IPAD}").lanes[0]["boot"] == "ipad"

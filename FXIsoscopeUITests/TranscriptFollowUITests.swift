@@ -290,9 +290,11 @@ final class TranscriptFollowUITests: DemoUITestCase {
     // Each drag takes 4 s or more on GitHub's 3-CPU runner (the app is found again after
     // every gesture), so 30 of them outlast the default 2 minutes (they took 171 s once, and
     // 3 minutes of them still left the capsule up in run 52404059020): ask for 7, and stop
-    // dragging at 6 so a miss is the assertion below, not a hung test (020350).
-    executionTimeAllowance = 420
-    let giveUp = Date().addingTimeInterval(360)
+    // dragging at 6 so a miss is the assertion below, not a hung test (020350). Run times on
+    // the lane runners: 143 s (failed), 369 s (passed), 376 s (failed at the give-up): ask
+    // for 11 and stop dragging at 10 (022414).
+    executionTimeAllowance = 660
+    let giveUp = Date().addingTimeInterval(600)
     openStreaming()
     holdIt()
     // Slow drags up, each past the bottom once there: the overscroll and its bounce back.

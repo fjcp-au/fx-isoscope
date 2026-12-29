@@ -138,8 +138,7 @@ final class DrillDownBackUITests: DemoUITestCase {
     let open = springboard.buttons["Open"]
     if open.waitForExistence(timeout: 1) { open.tap() }
     if !Self.allowed {
-      let allow = springboard.buttons["Allow"]
-      if allow.waitForExistence(timeout: 6) { allow.tap() }
+      answerAlert()
       Self.allowed = true
     }
   }

@@ -542,9 +542,9 @@ class DemoUITestCase: XCTestCase {
       let c = String(character)
       switch c {
       case "\n":
-        tapWhenHittable(app.buttons["Return"])
+        guard tapWhenHittable(app.buttons["Return"]) else { return }
       case " ":
-        tapWhenHittable(app.keys["space"])
+        guard tapWhenHittable(app.keys["space"]) else { return }
       case "-":
         if app.keys["-"].exists {
           app.keys["-"].tap()
@@ -557,7 +557,7 @@ class DemoUITestCase: XCTestCase {
         }
       default:
         let key = app.keys[c].exists ? app.keys[c] : app.keys[c.uppercased()]
-        tapWhenHittable(key)
+        guard tapWhenHittable(key) else { return }
       }
     }
   }
@@ -565,10 +565,23 @@ class DemoUITestCase: XCTestCase {
   /// Taps a key once it can be hit. On GitHub's slow runner the keyboard went out of reach
   /// right after the first key ("Computed hit point {-1, -1}") and the rest of the word went
   /// nowhere; the app raises it again a moment later, so the key is waited for, and a keyboard
-  /// that never comes back still fails the test.
-  private func tapWhenHittable(_ key: XCUIElement) {
-    _ = eventually { key.exists && key.isHittable }
+  /// that never comes back fails the test at once, with the screen and the element tree
+  /// attached (a hang until the test's time allowance said nothing about why).
+  private func tapWhenHittable(_ key: XCUIElement) -> Bool {
+    guard eventually({ key.exists && key.isHittable }) else {
+      let shot = XCTAttachment(screenshot: app.screenshot())
+      shot.name = "key not hittable: screen"
+      shot.lifetime = .keepAlways
+      add(shot)
+      let tree = XCTAttachment(string: app.debugDescription)
+      tree.name = "key not hittable: tree"
+      tree.lifetime = .keepAlways
+      add(tree)
+      XCTFail("the key never became hittable: \(key)")
+      return false
+    }
     key.tap()
+    return true
   }
 
   /// Waits for a static text containing `text`.

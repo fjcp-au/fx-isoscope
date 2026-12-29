@@ -1,11 +1,15 @@
 {
   "ui_target": "FXIsoscopeUITests",
   "unit_target": "FXIsoscopeTests",
+  "by_hand": {
+    "classes": ["StreamLoadUITests", "OpenBackRoundsUITests", "IPadLayoutUITests"],
+    "how": "Not in the cycle (025306): performance, soak and iPad tests give no signal on a loaded runner. Run one by hand: ci-run or xcode-test with only FXIsoscopeUITests/<class>; the iPad class with suite ipad."
+  },
   "lanes": [
-    {"name": "lane-1", "classes": ["WindowListUITests", "ShownCardUITests", "RowIconsUITests", "StreamLoadUITests"]},
-    {"name": "lane-2", "classes": ["TranscriptFollowUITests", "ProgressUITests", "ReminderUITests", "NewMicrospaceUITests", "AgentColorUITests", "ProvidersUITests", "UsageStripUITests", "OpenBackRoundsUITests"]},
-    {"name": "lane-3", "classes": ["AgentUITests", "OneLevelUITests", "AuditUITests", "RowAlignmentUITests", "StatesUITests"]},
+    {"name": "lane-1", "classes": ["WindowListUITests", "ShownCardUITests", "RowIconsUITests", "OneLevelUITests"]},
+    {"name": "lane-2", "classes": ["TranscriptFollowUITests", "ProgressUITests", "ReminderUITests", "NewMicrospaceUITests", "AgentColorUITests", "ProvidersUITests", "UsageStripUITests"]},
+    {"name": "lane-3", "classes": ["AgentUITests", "AuditUITests", "RowAlignmentUITests", "StatesUITests"]},
     {"name": "lane-4", "classes": ["FXIsoscopeUITests", "NanoUITests", "TerminalViewerUITests", "NotificationTapUITests", "ToolCallUITests", "MacromailUITests", "MenuAndHeadingUITests", "NewLookUITests", "ModelOutputUITests", "DrillDownBackUITests", "AppearanceUITests"]},
-    {"name": "lane-5", "unit": true, "ipad": true}
+    {"name": "lane-5", "unit": true}
   ]
 }

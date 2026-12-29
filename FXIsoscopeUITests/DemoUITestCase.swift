@@ -542,9 +542,9 @@ class DemoUITestCase: XCTestCase {
       let c = String(character)
       switch c {
       case "\n":
-        app.buttons["Return"].tap()
+        tapWhenHittable(app.buttons["Return"])
       case " ":
-        app.keys["space"].tap()
+        tapWhenHittable(app.keys["space"])
       case "-":
         if app.keys["-"].exists {
           app.keys["-"].tap()
@@ -557,9 +557,18 @@ class DemoUITestCase: XCTestCase {
         }
       default:
         let key = app.keys[c].exists ? app.keys[c] : app.keys[c.uppercased()]
-        key.tap()
+        tapWhenHittable(key)
       }
     }
+  }
+
+  /// Taps a key once it can be hit. On GitHub's slow runner the keyboard went out of reach
+  /// right after the first key ("Computed hit point {-1, -1}") and the rest of the word went
+  /// nowhere; the app raises it again a moment later, so the key is waited for, and a keyboard
+  /// that never comes back still fails the test.
+  private func tapWhenHittable(_ key: XCUIElement) {
+    _ = eventually { key.exists && key.isHittable }
+    key.tap()
   }
 
   /// Waits for a static text containing `text`.

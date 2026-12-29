@@ -263,7 +263,8 @@ final class TranscriptFollowUITests: DemoUITestCase {
     let giveUp = Date().addingTimeInterval(600)
     openStreaming()
     // 025306: one swipe up is enough to hold (holdIt swipes up to 6 times, each of which the
-    // drags below must win back), so few drags are needed; the unit tests cover the logic.
+    // drags below must win back). The drag count and times stay at 022414's: 8 drags and 3
+    // minutes of drags both fell short on GitHub (runs 52437929522 and 52404059020).
     scroll.swipeDown()
     XCTAssertTrue(eventually(2) { capsule.exists }, "scrolling up holds")
     // Slow drags up, each past the bottom once there: the overscroll and its bounce back.

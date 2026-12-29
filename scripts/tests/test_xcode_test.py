@@ -230,6 +230,12 @@ class TestArguments:
         assert "platform=iOS Simulator,name=iPad Air 11" in argv and "-resultBundlePath" in argv
         assert argv[-1] == "-only-testing:FXIsoscopeUITests/IPadLayoutUITests"
 
+    def test_only_takes_several_classes_split_at_commas(self, script: ModuleType) -> None:
+        argv = argv_of(script, "--action", "test-without-building", "--only",
+                       "FXIsoscopeUITests/AgentUITests,FXIsoscopeUITests/NanoUITests")
+        assert tests_named(argv) == ["-only-testing:FXIsoscopeUITests/AgentUITests",
+                                     "-only-testing:FXIsoscopeUITests/NanoUITests"]
+
     def test_building_for_testing_runs_nothing(self, script: ModuleType) -> None:
         argv = argv_of(script, "--action", "build-for-testing")
         assert argv[:2] == ["xcodebuild", "build-for-testing"]

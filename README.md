@@ -34,7 +34,7 @@ The remote packages, pinned exactly and fetched by Xcode, are SwiftTerm (the Mac
 3. Pick the iPhone as the run destination and Run. The first launch asks for Local Network and Camera access.
 4. On the Mac, share a window (Share with Phone…) and scan its QR code from the app.
 
-Tests run on the simulator: `xcodebuild test -project FXIsoscope.xcodeproj -scheme FXIsoscope -destination 'platform=iOS Simulator,name=iPhone 18 Pro'` (agents use the microspace's `xcode-test` script, which can run them on GitHub (`local` false): the `ci` workflow, started by hand with a suite of `unit`, `ui-1`, `ui-2` or `ipad`). `FX_DEMO=1` in the scheme's environment runs the app against pretend shared windows.
+Tests run on the simulator: `xcodebuild test -project FXIsoscope.xcodeproj -scheme FXIsoscope -destination 'platform=iOS Simulator,name=iPhone 18 Pro'` (agents use the microspace's `xcode-test` script, which can run them on GitHub (`local` false): the `ci` workflow, started by hand: the default suite `all` is one run, one build and at most 5 test lanes; `unit`, `ui-1`, `ui-2` or `ipad` run one suite). `FX_DEMO=1` in the scheme's environment runs the app against pretend shared windows.
 
 
 ## Releases

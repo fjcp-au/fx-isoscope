@@ -143,7 +143,8 @@ PHASE_LINES:     tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"^Test Suite '(All|Selected) tests' started"),   "build done, testing started"),
 )
 FIRST_CASE:      re.Pattern[str]     = re.compile(r"^Test [Cc]ase '.*' started")
-SAFE_NAME:       re.Pattern[str]     = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_/ .-]*$")
+# a comma separates the classes of one --only (022414: a lane of the one GitHub run runs several classes in one call)
+SAFE_NAME:       re.Pattern[str]     = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_/ .,-]*$")
 FAILURE_MARKERS: tuple[str, ...]     = (" error: ", "** BUILD FAILED **", "** TEST FAILED **", "✘", "' failed (")
 WARNING_MARKER:  str                 = " warning: "
 # XCTest: Test Case '-[FXIsoscopeUITests.StatesUITests testFirstRun]' passed (19.078 seconds).
@@ -561,7 +562,7 @@ class XcodeRun:
             return cls(action=args.action, targets=(), device=device, item=item, priority=args.priority, root=root,
                        runner=args.runner, step=args.step)
         if args.only:
-            return cls(action=args.action, targets=(args.only,), device=device, parallel=parallel, item=item, priority=args.priority,
+            return cls(action=args.action, targets=tuple(part for part in args.only.split(",") if part), device=device, parallel=parallel, item=item, priority=args.priority,
                        root=root, runner=args.runner, local=local, tuned=tuned, step=args.step)
         name  = args.suite or DEFAULT_SUITE
         suite = SUITES[name]

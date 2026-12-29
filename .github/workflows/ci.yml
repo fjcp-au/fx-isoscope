@@ -7,20 +7,27 @@ run-name: ci ${{ inputs.suite }} ${{ inputs.filter }}
 # pinned. The test command lives in the repo's own script, `xcode-test.py --runner`, so this
 # file holds no build flags; the runs are unsigned (simulator only).
 #
+# 022414: one run is one cycle. One build job makes the app and the tests once; at most 5 test lanes (the
+# `lane` job's matrix, from .github/ci-lanes.json) each run a balanced group of test classes one after another.
+# The lanes start with the build: they set up their simulator while it runs, and take the build as their last
+# set-up step. GitHub gives the account 5 Macs at once, so the build Mac and 4 lanes start together and the last
+# lane (the unit tests and the iPad class, the lightest) starts when the build Mac is free.
+#
 # project.yml reaches the shared package by `../fx-scopekit`, so that repo is checked out
 # beside this one, as on the Mac.
 on:
   workflow_dispatch:
     inputs:
       suite:
-        description: The tests to run
+        description: The tests to run; all is the whole cycle (the lanes of .github/ci-lanes.json), the others one suite on one Mac
         type: choice
         options:
+          - all
           - unit
           - ui-1
           - ui-2
           - ipad
-        default: unit
+        default: all
       filter:
         description: One test class or test (FXIsoscopeTests/ThermalLogTests, the smallest), instead of the suite; it builds only that test's target, with a 15 min build and a 5 min test
         type: string
@@ -30,13 +37,33 @@ permissions:
   contents: read
   # 011909: the tests step posts a short commit status every 30 s, so a run whose runner dies still leaves its last state
   statuses: write
+  # 022414: a lane reads the run's own jobs and files to see when the build is ready, or failed
+  actions: read
 
 concurrency:
   group: ci-${{ github.ref }}-${{ inputs.suite }}-${{ inputs.filter }}
   cancel-in-progress: true
 
 jobs:
+  # 022414: which lanes this run has and what its one build makes; on Linux, which GitHub's cap of 5 macOS jobs does not count
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      matrix:     ${{ steps.plan.outputs.matrix }}
+      build_only: ${{ steps.plan.outputs.build_only }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Plan the lanes
+        id: plan
+        env:
+          SUITE: ${{ inputs.suite }}
+          FILTER: ${{ inputs.filter }}
+        run: python3 -I scripts/ci-lanes.py "$SUITE" "$FILTER" | tee -a "$GITHUB_OUTPUT"
+
   build:
+    needs: plan
     runs-on: xcode-27
     timeout-minutes: 49
     env:
@@ -135,11 +162,11 @@ jobs:
       # is booted, and none deleted, before it:
       # the asset catalog compiler (actool) needs CoreSimulator and an iOS runtime, and a boot's processes starved
       # the 3-CPU runner (load 485, run 52228685203). It builds for the generic simulator destination, so the tests
-      # below run from its build with `test-without-building`
+      # of every lane run from its build with `test-without-building`. 022414: it builds the targets of every lane
       - name: Build the app and the tests
         timeout-minutes: ${{ inputs.filter != '' && 16 || 30 }}
         env:
-          SUITE: ${{ inputs.suite }}
+          BUILD_ONLY: ${{ needs.plan.outputs.build_only }}
           FILTER: ${{ inputs.filter }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -160,13 +187,11 @@ jobs:
           beat=$!
           # the last status carries the step's result; a runner that dies leaves its last pending one
           trap 'code=$?; kill $beat; if [ $code -eq 0 ]; then post success; else post failure; fi' EXIT
-          if [ -n "$FILTER" ]; then
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 15 --step generic-build --action build-for-testing --only "$FILTER"
-          else
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step generic-build --action build-for-testing --suite "$SUITE"
-          fi
+          limit=()
+          if [ -n "$FILTER" ]; then limit=(--limit 15); fi
+          uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner "${limit[@]}" --step generic-build --action build-for-testing --only "$BUILD_ONLY"
 
-      # the tests run on another runner, from the build's .xctestrun alone: the products go in one tar, since an
+      # the tests run on other runners, from the build's .xctestrun alone: the products go in one tar, since an
       # artifact keeps no permissions or links, and an app needs both
       - name: Pack the build for the tests
         timeout-minutes: 2
@@ -177,6 +202,7 @@ jobs:
           tar -czf build/build.tar.gz build/DerivedData/Build/Products build/Fixtures
           ls -l build/build.tar.gz build/DerivedData/Build/Products/*.xctestrun
 
+      # the lanes wait for this file (022414): its name is theirs to look for
       - name: Hand the build to the tests
         timeout-minutes: 2
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -201,16 +227,21 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: xcode-test-${{ inputs.suite }}-build
+          name: xcode-test-build
           path: |
             fx-isoscope/build/xcode-test.log
           if-no-files-found: ignore
           retention-days: 7
 
-  test:
-    needs: build
+  # 022414: no `needs: build`: a lane sets up its simulator while the build runs and takes the build last
+  lane:
+    needs: plan
+    name: lane ${{ matrix.name }}
     runs-on: xcode-27
     timeout-minutes: 70
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
       # so the steps' output shows as it is written, not when a buffer fills
@@ -267,23 +298,9 @@ jobs:
         timeout-minutes: 5
         run: time xcrun simctl list -j devices > /dev/null
 
-      # each part below is its own step with its own limit, so a hang shows where it is;
-      # all of them run xcode-test.py, which holds the only test path; the tests run from the build's .xctestrun alone:
-      # no project is generated or opened and no package is resolved here
-      - name: Get the build
-        timeout-minutes: 2
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: build-for-tests
-          path: fx-isoscope/build
-
-      - name: Unpack the build
-        timeout-minutes: 1
-        run: tar -xzf build/build.tar.gz
-
-      # 011909: run 52258386690 starved before its first test (load 276 to 441, 65 MB free, the CoreSimulator volume
-      # process on top): CoreSimulator walks every runtime's tree (runner-images #15247). So drop the devices and
-      # runtimes the suites never use, here, after the build (its actool needs the runtimes); each in its own timed step, a failure changes nothing
+      # 011909: CoreSimulator walks every runtime's tree (runner-images #15247), so drop the devices and runtimes the
+      # suites never use; each in its own timed step, a failure changes nothing. 022414: the lane builds nothing,
+      # so this can run while the build job does
       - name: Delete the simulators the tests do not use
         timeout-minutes: 2
         continue-on-error: true
@@ -303,37 +320,59 @@ jobs:
           xcrun simctl list runtimes
           xcrun simctl list devices available
 
-      # 011909: the boot is asked for here, after the build: started during it, the boot's processes starved the
-      # 3-CPU runner (load 485, run 52228685203) and the build hit its limit. The step after this one waits for it
+      # each part below is its own step with its own limit, so a hang shows where it is;
+      # all of them run xcode-test.py, which holds the only test path; the tests run from the build's .xctestrun alone:
+      # no project is generated or opened and no package is resolved here
       - name: Start the simulator
         timeout-minutes: 3
         env:
-          SUITE: ${{ inputs.suite }}
-          FILTER: ${{ inputs.filter }}
-        run: |
-          if [ -n "$FILTER" ]; then
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step boot --only "$FILTER"
-          else
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step boot --suite "$SUITE"
-          fi
+          BOOT: ${{ matrix.boot }}
+        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step boot --suite "$BOOT"
 
       - name: Wait for the simulator
         timeout-minutes: 10
         id: booted
         env:
-          SUITE: ${{ inputs.suite }}
-          FILTER: ${{ inputs.filter }}
-        run: |
-          if [ -n "$FILTER" ]; then
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step simulator --only "$FILTER"
-          else
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step simulator --suite "$SUITE"
-          fi
+          BOOT: ${{ matrix.boot }}
+        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step simulator --suite "$BOOT"
 
-      - name: Run the tests
-        timeout-minutes: ${{ inputs.filter != '' && 16 || 30 }}
+      # 022414: the last set-up step. It ends when the build job's file is in the run, or fails when the build job
+      # failed or was cancelled (so a failed build ends every lane within seconds), or after 15 min
+      - name: Wait for the build
+        timeout-minutes: 20
         env:
-          SUITE: ${{ inputs.suite }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deadline=$((SECONDS + 15 * 60))
+          while true; do
+            files=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '[.artifacts[] | select(.name == "build-for-tests")] | length')
+            if [ "$files" != "0" ]; then echo "the build is ready after $SECONDS s"; break; fi
+            build=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '[.jobs[] | select(.name == "build")][0].conclusion // "running"')
+            case "$build" in
+              failure|cancelled|timed_out|skipped) echo "the build job ended: $build"; exit 1 ;;
+            esac
+            if [ "$SECONDS" -ge "$deadline" ]; then echo "no build after 15 min"; exit 1; fi
+            sleep 10
+          done
+
+      - name: Get the build
+        timeout-minutes: 2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-for-tests
+          path: fx-isoscope/build
+
+      - name: Unpack the build
+        timeout-minutes: 1
+        run: tar -xzf build/build.tar.gz
+
+      # the lane's parts one after another: a class list (one call), the unit suite, or the iPad class (its own boot).
+      # a part that fails does not stop the next; the step fails at the end
+      - name: Run the tests
+        timeout-minutes: 45
+        env:
+          LANE: ${{ matrix.name }}
+          PARTS: ${{ matrix.parts }}
           FILTER: ${{ inputs.filter }}
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -345,7 +384,7 @@ jobs:
             swap=$(sysctl -n vm.swapusage | awk '{print $6}')
             curl -s --max-time 10 -X POST -H "Authorization: Bearer $GH_TOKEN" \
               "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
-              -d "{\"state\":\"$1\",\"context\":\"heartbeat\",\"description\":\"load $load free ${free}MB comp ${comp}MB swap $swap: $last\"}" > /dev/null || true
+              -d "{\"state\":\"$1\",\"context\":\"heartbeat-$LANE\",\"description\":\"load $load free ${free}MB comp ${comp}MB swap $swap: $last\"}" > /dev/null || true
           }
           heartbeat() {
             while sleep 30; do post pending; done
@@ -354,11 +393,26 @@ jobs:
           beat=$!
           # the last status carries the step's result; a runner that dies leaves its last pending one
           trap 'code=$?; kill $beat; if [ $code -eq 0 ]; then post success; else post failure; fi' EXIT
-          if [ -n "$FILTER" ]; then
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --limit 15 --action test-without-building --only "$FILTER"
-          else
-            uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --action test-without-building --suite "$SUITE"
-          fi
+          xt=(uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner)
+          limit=()
+          if [ -n "$FILTER" ]; then limit=(--limit 15); fi
+          mkdir -p build/results
+          failed=0
+          n=0
+          while read -r part; do
+            n=$((n + 1))
+            only=$(jq -r '.only // empty' <<< "$part")
+            suite=$(jq -r '.suite // empty' <<< "$part")
+            if [ "$suite" = ipad ]; then
+              xcrun simctl shutdown all || true
+              "${xt[@]}" --step boot --suite ipad
+              "${xt[@]}" --step simulator --suite ipad
+            fi
+            if [ -n "$only" ]; then select=(--only "$only"); else select=(--suite "$suite"); fi
+            "${xt[@]}" "${limit[@]}" --action test-without-building "${select[@]}" || failed=1
+            if [ -d build/tests.xcresult ]; then mv build/tests.xcresult "build/results/part-$n.xcresult"; fi
+          done < <(jq -c '.[]' <<< "$PARTS")
+          exit $failed
 
       # a step killed at its limit may not have shut its simulators down
       - name: Shut the simulators down
@@ -372,9 +426,9 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: xcode-test-${{ inputs.suite }}
+          name: xcode-test-${{ matrix.name }}
           path: |
             fx-isoscope/build/xcode-test.log
-            fx-isoscope/build/tests.xcresult
+            fx-isoscope/build/results
           if-no-files-found: ignore
           retention-days: 7

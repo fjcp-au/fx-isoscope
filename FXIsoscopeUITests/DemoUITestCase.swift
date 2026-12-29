@@ -568,7 +568,7 @@ class DemoUITestCase: XCTestCase {
   /// that never comes back fails the test at once, with the screen and the element tree
   /// attached (a hang until the test's time allowance said nothing about why).
   private func tapWhenHittable(_ key: XCUIElement) -> Bool {
-    guard eventually({ key.exists && key.isHittable }) else {
+    guard eventually { key.exists && key.isHittable } else {
       let shot = XCTAttachment(screenshot: app.screenshot())
       shot.name = "key not hittable: screen"
       shot.lifetime = .keepAlways

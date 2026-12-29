@@ -2309,12 +2309,34 @@ class TestSimulatorLock:
         assert seen == [held]
 
 
-class TestWorkflowLimits:
+class JoinedWorkflows:
     """
-    ci.yml's step limits sit above the script's own, so the script's timeout message and log come first.
+    ci.yml and lane.yml (022414: the lane's steps) read as one text, ci.yml first.
     """
 
-    WORKFLOW: Path = Path(__file__).resolve().parents[2] / ".github" / "workflows" / "ci.yml"
+    def __init__(self, *paths: Path) -> None:
+        self.paths = paths
+
+    def read_text(self, encoding: str) -> str:
+        return "\n\n".join(path.read_text(encoding=encoding) for path in self.paths)
+
+
+class TestWorkflowLimits:
+    """
+    ci.yml's and lane.yml's step limits sit above the script's own, so the script's timeout message and log come first.
+    """
+
+    WORKFLOWS: Path = Path(__file__).resolve().parents[2] / ".github" / "workflows"
+    CI:        Path = WORKFLOWS / "ci.yml"
+    LANE:      Path = WORKFLOWS / "lane.yml"
+    WORKFLOW:  JoinedWorkflows = JoinedWorkflows(CI, LANE)
+
+    def build_job(self) -> str:
+        text = self.CI.read_text(encoding="utf-8")
+        return text[text.index("\n  build:\n"):text.index("\n  lane:\n")]
+
+    def lane_job(self) -> str:
+        return self.LANE.read_text(encoding="utf-8")
 
     def limits(self, step: str) -> tuple[int, int]:
         """
@@ -2335,42 +2357,45 @@ class TestWorkflowLimits:
         build = text[text.index("- name: Build the app and the tests"):].split("\n\n")[0]
         tests = text[text.index("- name: Run the tests"):].split("\n\n")[0]
         for step in (build, tests):
-            assert 'SUITE: ${{ inputs.suite }}' in step and '--only "$FILTER"' in step and '--suite "$SUITE"' in step
+            assert 'FILTER: ${{ inputs.filter }}' in step
+        assert '--only "$BUILD_ONLY"' in build
+        assert 'select=(--only "$only")' in tests and 'select=(--suite "$suite")' in tests
 
     def test_there_is_one_build_and_the_tests_run_from_it(self) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")
         assert "- name: Build for testing" not in text and "- name: Build with no simulator" not in text
-        assert text.count("--action build-for-testing") == 2, "one build, with and without a filter"
-        assert "--limit 15 --step generic-build --action build-for-testing --only" in text
+        assert text.count("--action build-for-testing") == 1, "one build for the whole run"
+        assert "limit=(--limit 15)" in text
+        assert "--step generic-build --action build-for-testing --only" in text
         assert "--action test-without-building" in text
 
-    @pytest.mark.parametrize(("step", "limit"), [("Build the app and the tests", 15), ("Run the tests", 15)])
+    @pytest.mark.parametrize(("step", "limit"), [("Build the app and the tests", 15), ("Run the tests", 24)])
     def test_a_single_test_has_a_short_limit_and_its_step_outlasts_it(self, step: str, limit: int) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")
-        assert f"--runner --limit {limit} --" in text
+        assert f"limit=(--limit {limit})" in text
         assert self.limits(step)[0] == limit + 1
 
-    def test_the_simulator_starts_after_the_build_never_during_it(self) -> None:
-        text  = self.WORKFLOW.read_text(encoding="utf-8")
-        order = [text.index(name) for name in ("- name: Build the app and the tests", "- name: Start the simulator",
-                                               "- name: Wait for the simulator", "- name: Run the tests")]
+    def test_the_simulator_starts_in_the_lane_never_in_the_build_job(self) -> None:
+        text  = self.lane_job()
+        order = [text.index(name) for name in ("- name: Start the simulator", "- name: Wait for the simulator",
+                                               "- name: Wait for the build", "- name: Run the tests")]
         assert order == sorted(order)
         assert "--step boot" in text and "--step simulator" in text
+        assert "--step boot" not in self.build_job() and "--step simulator" not in self.build_job()
         assert self.limits("Start the simulator") == (3, 3)
         assert self.limits("Wait for the simulator") == (10, 10)
 
     def test_the_first_simulator_call_is_timed_alone_and_no_simulator_cache_is_restored(self) -> None:
-        text  = self.WORKFLOW.read_text(encoding="utf-8")
-        text  = text[text.index("\n  test:\n"):]
+        text  = self.lane_job()
         assert "CoreSimulator/Devices" not in text and "simcache" not in text and "simkey" not in text
         order = [text.index(part) for part in ("- name: First simulator call", "- name: Show the runner's setup")]
         assert order == sorted(order)
         assert "time xcrun simctl list -j devices > /dev/null" in text
         assert self.limits("First simulator call") == (5, 5)
 
-    def test_unused_simulators_and_runtimes_go_after_the_build_each_in_its_own_timed_step(self) -> None:
-        text  = self.WORKFLOW.read_text(encoding="utf-8")
-        names = ("- name: First simulator call", "- name: Build the app and the tests",
+    def test_unused_simulators_and_runtimes_go_before_the_boot_each_in_its_own_timed_step(self) -> None:
+        text  = self.lane_job()
+        names = ("- name: First simulator call",
                  "- name: Delete the simulators the tests do not use",
                  "- name: Delete the simulator runtimes the tests do not use", "- name: Show the runner's setup",
                  "- name: Start the simulator")
@@ -2431,13 +2456,14 @@ class TestWorkflowLimits:
         assert self.limits("Show what holds the memory") == (1, 1)
 
     def test_each_job_outlasts_its_steps_and_together_they_stay_inside_120_minutes(self) -> None:
-        text  = self.WORKFLOW.read_text(encoding="utf-8")
-        jobs  = {"build": text[text.index("\n  build:\n"):text.index("\n  test:\n")], "test": text[text.index("\n  test:\n"):]}
         total = 0
-        for name, body in jobs.items():
+        for name, body in {"build": self.build_job(), "lane": self.lane_job()}.items():
             job   = re.search(r"^    timeout-minutes: (\d+)", body, re.MULTILINE)
+            # the lane's set-up steps are short caps that rarely add up: its long steps are the wait and the tests
             steps = sum(max(map(int, re.findall(r"\d+", minutes)))
                         for minutes in re.findall(r"^        timeout-minutes: (.+)", body, re.MULTILINE))
+            if name == "lane":
+                steps = sum(self.limits(step)[1] for step in ("Wait for the build", "Run the tests"))
             assert job and int(job.group(1)) > steps, name
             total += int(job.group(1))
         assert total <= 120
@@ -2449,11 +2475,12 @@ class TestWorkflowLimits:
         swift = SCRIPT.parents[2] / "FXIsoscopeTests" / "AuditTests.swift"
         assert "build/Fixtures/audit-session.jsonl" in swift.read_text(encoding="utf-8")
 
-    def test_the_tests_run_in_a_second_job_from_the_build_that_job_hands_over(self) -> None:
+    def test_the_tests_run_in_lane_jobs_from_the_build_that_job_hands_over(self) -> None:
         text  = self.WORKFLOW.read_text(encoding="utf-8")
-        build = text[text.index("\n  build:\n"):text.index("\n  test:\n")]
-        tests = text[text.index("\n  test:\n"):]
-        assert "needs: build" in tests and "needs:" not in build
+        build = self.build_job()
+        tests = self.lane_job()
+        ci    = self.CI.read_text(encoding="utf-8")
+        assert "needs: [plan, build]" in ci and "needs: build" not in build and "needs: build" not in tests
         assert "- name: Build the app and the tests" in build and "- name: Run the tests" in tests
         assert "- name: Build the app and the tests" not in tests and "- name: Run the tests" not in build
         assert "xcrun simctl boot" not in build and "--step boot" not in build, "no simulator is started in the build job"

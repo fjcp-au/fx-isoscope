@@ -185,15 +185,15 @@ jobs:
           retention-days: 7
 
       # 022414: the last set-up step. It ends when the build job's file is in the run, or fails when the build job
-      # failed or was cancelled (so a failed build ends every lane within seconds), or after 25 min (the build's own
-      # limit is 49 min, but its Mac may start late when other runs of the account hold the 5). It prints the build
+      # failed or was cancelled (so a failed build ends every lane within seconds), or after 22 min (the build's own
+      # limit is 49 min, but a run takes about 15, and its Mac may start late when other runs of the account hold the 5). It prints the build
       # job's state each minute
       - name: Wait for the build
-        timeout-minutes: 30
+        timeout-minutes: 25
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          deadline=$((SECONDS + 25 * 60))
+          deadline=$((SECONDS + 22 * 60))
           shown=-60
           while true; do
             files=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '[.artifacts[] | select(.name == "build-for-tests")] | length')
@@ -204,7 +204,7 @@ jobs:
             case "$build" in
               failure|cancelled|timed_out|skipped) echo "the build job ended: $build"; exit 1 ;;
             esac
-            if [ "$SECONDS" -ge "$deadline" ]; then echo "no build after 25 min"; exit 1; fi
+            if [ "$SECONDS" -ge "$deadline" ]; then echo "no build after 22 min"; exit 1; fi
             sleep 10
           done
 
@@ -222,7 +222,7 @@ jobs:
       # the lane's parts one after another: a class list (one call), the unit suite, or the iPad class (its own boot).
       # a part that fails does not stop the next; the step fails at the end
       - name: Run the tests
-        timeout-minutes: ${{ inputs.filter != '' && 25 || 45 }}
+        timeout-minutes: ${{ inputs.filter != '' && 25 || 40 }}
         env:
           LANE: ${{ inputs.name }}
           PARTS: ${{ inputs.parts }}

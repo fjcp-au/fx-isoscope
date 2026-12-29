@@ -19,7 +19,7 @@ TAG:       str = r"v(\d+\.\d+\.\d+)"
 
 # MICA's root first (a worktree's own), else this script's repo.
 WORKSPACE_ROOT: Path = Path(os.environ.get("MICA_MICROSPACE_ROOT") or Path(__file__).resolve().parents[2])
-STAGING:        Path = WORKSPACE_ROOT / "tmp" / "release"
+STAGING:        Path = WORKSPACE_ROOT / "tmp" / "ipa"
 
 
 class Failure(Exception): ...

@@ -29,7 +29,7 @@ def fake(monkeypatch: pytest.MonkeyPatch) -> FakeRun:
 
 def test_it_refuses_without_a_staged_ipa_and_never_builds(publish, fake, monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(publish, "tailnet_host", lambda: "mac.tailnet.ts.net")
-    monkeypatch.setattr(_ipa_build, "STAGING", tmp_path / "tmp" / "release")
+    monkeypatch.setattr(_ipa_build, "STAGING", tmp_path / "tmp" / "ipa")
     monkeypatch.setattr(sys, "argv", ["publish-iphone", "--version", "1.13.0"])
     assert publish.main() == 1
     assert "no staged release IPA for 1.13.0; run release-ipa" in capsys.readouterr().err
@@ -37,8 +37,8 @@ def test_it_refuses_without_a_staged_ipa_and_never_builds(publish, fake, monkeyp
 
 
 def test_it_publishes_the_staged_ipa(publish, fake, monkeypatch, tmp_path):
-    make_ipa(tmp_path / "tmp" / "release" / "1.13.0" / "FXIsoscope-1.13.0-27.ipa")
-    monkeypatch.setattr(_ipa_build, "STAGING", tmp_path / "tmp" / "release")
+    make_ipa(tmp_path / "tmp" / "ipa" / "1.13.0" / "FXIsoscope-1.13.0-27.ipa")
+    monkeypatch.setattr(_ipa_build, "STAGING", tmp_path / "tmp" / "ipa")
     monkeypatch.setattr(publish, "PUBLIC", tmp_path / "public")
     monkeypatch.setattr(publish, "tailnet_host", lambda: "mac.tailnet.ts.net")
     monkeypatch.setattr(publish, "ensure_serve", lambda: None)

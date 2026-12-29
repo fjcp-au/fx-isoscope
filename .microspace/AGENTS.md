@@ -82,14 +82,15 @@ The user, 2026-11-15 (via arch): targeted tests for a change and a release, the 
 
 ## Releasing: "ship it" includes publishing
 
-- **"Ship it" here is:** test (targeted tests), commit, tag, push, **publish** (the release's IPA on GitHub, then `publish-iphone`); it stops there.
+- **"Ship it" here is:** test (targeted tests), commit, tag, push, **publish** (`publish-iphone`; the IPA is never put on GitHub); it stops there.
 - **The user chooses when it's installed** (2026-11-21, via arch): a release ends with `publish-iphone` and the install-page link (the address is in `AGENTS.local.md`) in the report.
 - **Installing:** asking the user is arch's; run `install-iphone` only on his yes, passed on by arch, or when he asks you directly.
   - It installs on the home iPhone named in `install.local.toml` only, never a work iPhone or anyone else's device.
   - It is an unsafe script: `install-iphone` with `unsandboxed: true`, behind his y/N.
   - It refuses any device but the home iPhone, checked by UDID.
-- **The release's IPA is built once, in build-release:** the `release-ipa` reported script builds the development-signed `FXIsoscope-<version>-<build>.ipa` into `tmp/release/<version>/`; the order is tag, `release-ipa`, publish, install.
-- **Publish and install never build:** `publish-iphone` serves that staged IPA and `install-iphone` installs it (each refuses when none is staged); `publish-release` attaches it to the tag's GitHub release. The steps are under "Releasing" in `docs/technical-design.md`.
+- **The release's IPA is built once, in build-release:** the `release-ipa` reported script builds the development-signed `FXIsoscope-<version>-<build>.ipa` into `tmp/ipa/<version>/`, which stays on this laptop; the order is tag, `release-ipa`, `publish-iphone`, install.
+- **Never attach the IPA to a GitHub release, and never run `publish-release`:** the IPA's provisioning profile lists the family's device ids, and the repo is public (042905). A release is the tag alone.
+- **Publish and install never build:** `publish-iphone` serves that staged IPA and `install-iphone` installs it (each refuses when none is staged); nothing publishes it to GitHub. The steps are under "Releasing" in `docs/technical-design.md`.
 
 
 ## A big UI rework: a preview on the user's Mac

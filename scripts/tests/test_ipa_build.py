@@ -128,29 +128,29 @@ def tags_fake(monkeypatch: pytest.MonkeyPatch, tags: str) -> None:
 
 def test_staged_ipa_defaults_to_the_newest_tags_version(ipa_build, monkeypatch, tmp_path):
     tags_fake(monkeypatch, "v1.14.0\nv1.13.0\nnotes\n")
-    make_ipa(tmp_path / "tmp" / "release" / "1.14.0" / "FXIsoscope-1.14.0-28.ipa", version="1.14.0", number="28")
-    make_ipa(tmp_path / "tmp" / "release" / "1.13.0" / "FXIsoscope-1.13.0-27.ipa")
-    ipa, build = ipa_build.staged_ipa(staging=tmp_path / "tmp" / "release")
+    make_ipa(tmp_path / "tmp" / "ipa" / "1.14.0" / "FXIsoscope-1.14.0-28.ipa", version="1.14.0", number="28")
+    make_ipa(tmp_path / "tmp" / "ipa" / "1.13.0" / "FXIsoscope-1.13.0-27.ipa")
+    ipa, build = ipa_build.staged_ipa(staging=tmp_path / "tmp" / "ipa")
     assert (ipa.name, build.version, build.number) == ("FXIsoscope-1.14.0-28.ipa", "1.14.0", "28")
 
 
 def test_staged_ipa_by_version(ipa_build, tmp_path):
-    make_ipa(tmp_path / "tmp" / "release" / "1.13.0" / "FXIsoscope-1.13.0-27.ipa")
-    assert ipa_build.staged_ipa("1.13.0", tmp_path / "tmp" / "release")[1].version == "1.13.0"
+    make_ipa(tmp_path / "tmp" / "ipa" / "1.13.0" / "FXIsoscope-1.13.0-27.ipa")
+    assert ipa_build.staged_ipa("1.13.0", tmp_path / "tmp" / "ipa")[1].version == "1.13.0"
 
 
 def test_staged_ipa_refuses_when_the_newest_tag_has_none(ipa_build, monkeypatch, tmp_path):
     tags_fake(monkeypatch, "v1.14.0\nv1.13.0\n")
-    make_ipa(tmp_path / "tmp" / "release" / "1.13.0" / "FXIsoscope-1.13.0-27.ipa")
+    make_ipa(tmp_path / "tmp" / "ipa" / "1.13.0" / "FXIsoscope-1.13.0-27.ipa")
     with pytest.raises(ipa_build.Failure, match="no staged release IPA for 1.14.0; run release-ipa in build-release"):
-        ipa_build.staged_ipa(staging=tmp_path / "tmp" / "release")
+        ipa_build.staged_ipa(staging=tmp_path / "tmp" / "ipa")
 
 
 def test_staged_ipa_refuses_two_ipas(ipa_build, tmp_path):
     for name in ("a.ipa", "b.ipa"):
-        make_ipa(tmp_path / "tmp" / "release" / "1.13.0" / name)
+        make_ipa(tmp_path / "tmp" / "ipa" / "1.13.0" / name)
     with pytest.raises(ipa_build.Failure, match="several staged IPAs for 1.13.0"):
-        ipa_build.staged_ipa("1.13.0", tmp_path / "tmp" / "release")
+        ipa_build.staged_ipa("1.13.0", tmp_path / "tmp" / "ipa")
 
 
 def test_staged_ipa_without_any_tag_needs_a_version(ipa_build, monkeypatch, tmp_path):

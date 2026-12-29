@@ -5,23 +5,6 @@ import XCTest
 /// window's list and a sheet over it alike. Every link is one blue, the standard blue.
 @MainActor
 final class AppearanceUITests: DemoUITestCase {
-  func testTheAppIsDarkWithTheSystemInLightMode() {
-    let was = XCUIDevice.shared.appearance
-    XCUIDevice.shared.appearance = .light
-    // back as it was; `.unspecified` can't be set
-    if was != .unspecified, was != .light {
-      addTeardownBlock { @MainActor in XCUIDevice.shared.appearance = was }
-    }
-    launch(fresh: true)
-    waitFor(row("Phone notifications"))
-    XCTAssertLessThan(Self.brightness(app.screenshot()), 0.25, "the list is dark")
-    app.buttons["Settings"].tap()
-    waitFor(app.buttons["Add a Shared Window"])
-    XCTAssertLessThan(Self.brightness(app.screenshot()), 0.25, "a sheet is dark")
-    app.buttons["Done"].tap()
-    launchAfreshNext()
-  }
-
   /// A list link and a table link are one blue, the standard blue (043612's second check),
   /// in the Plan file and in its agent's reply, with the system light and dark. The
   /// screenshots are kept for the user: the links beside the human's message.
@@ -68,7 +51,7 @@ final class AppearanceUITests: DemoUITestCase {
 
   /// The blue the app's links should be: the system blue resolved dark, in either system mode,
   /// since the app is always dark (Info.plist's `UIUserInterfaceStyle`, checked by
-  /// `testTheAppIsDarkWithTheSystemInLightMode`); the light system blue would be wrong.
+  /// `AppearanceTests.theAppAsksForDarkWhateverTheSystemSays`); the light system blue would be wrong.
   static let appBlue = rgb(UIColor.systemBlue.resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark)))
 
   /// The core blue of the text holding `list`'s link and of `table`'s cell: each within a

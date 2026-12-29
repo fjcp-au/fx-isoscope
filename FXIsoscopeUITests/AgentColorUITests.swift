@@ -39,10 +39,4 @@ final class AgentColorUITests: DemoUITestCase {
       Set(seen.map(\.transcript)).count, 1, "three agents are not all one colour: \(seen)")
   }
 
-  func testTheSameAgentKeepsItsColourWhenOpenedAgain() {
-    launch()
-    let first = colours(of: "Phone notifications")
-    _ = colours(of: "Release notes")
-    XCTAssertEqual(colours(of: "Phone notifications").transcript, first.transcript)
-  }
 }

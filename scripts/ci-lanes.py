@@ -25,7 +25,9 @@ class Plan:
     def from_inputs(cls, suite: str, filter: str, config: dict) -> Self:
         unit, ui = config["unit_target"], config["ui_target"]
         if filter:
-            names = [name if "/" in name else f"{ui}/{name}" for name in re.split(r"[|,]", filter) if name]
+            # a name that starts with a target is whole; `Class` and `Class/test` get the UI target
+            names = [name if name.split("/")[0] in (unit, ui) else f"{ui}/{name}"
+                     for name in re.split(r"[|,]", filter) if name]
             only  = ",".join(names)
             return cls(only, [lane("filter", boot_of(names, unit, ui), [{"only": only}])])
         if suite in SINGLE:

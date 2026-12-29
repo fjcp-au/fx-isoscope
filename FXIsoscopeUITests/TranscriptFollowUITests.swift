@@ -254,11 +254,11 @@ final class TranscriptFollowUITests: DemoUITestCase {
 
   func testDraggingBackToTheBottomFollows() {
     // Each drag takes 4 s or more on GitHub's 3-CPU runner (the app is found again after
-    // every gesture), so many outlast the default 2 minutes (30 took 171 s once). 025306: a few
-    // drags, 8 at most, and stop dragging at 90 s so a miss is the assertion below, not a hung
-    // test (020350). If 8 miss on GitHub (run 52404059020 once needed more), raise the cap.
-    executionTimeAllowance = 120
-    let giveUp = Date().addingTimeInterval(90)
+    // every gesture), so many outlast the default 2 minutes (30 took 171 s once). 025306: the single
+    // hold swipe below saves the most; 8 drags were too few on GitHub (run 52437929522), so 30
+    // at most, stopping at 180 s so a miss is the assertion below, not a hung test (020350).
+    executionTimeAllowance = 240
+    let giveUp = Date().addingTimeInterval(180)
     openStreaming()
     // 025306: one swipe up is enough to hold (holdIt swipes up to 6 times, each of which the
     // drags below must win back), so few drags are needed; the unit tests cover the logic.
@@ -268,7 +268,7 @@ final class TranscriptFollowUITests: DemoUITestCase {
     // A streamed entry is a tall cell in the new look (about 50 pt, one every 0.5 s: 100 pt
     // a second of new height), so a drag at the `.slow` speed gains nothing on the end. Still
     // slow to the bounce, but faster than what arrives.
-    for _ in 0..<8 where capsule.exists && Date() < giveUp {
+    for _ in 0..<30 where capsule.exists && Date() < giveUp {
       // From the middle (below 0.8 the drag started on the capsule or the message field and
       // scrolled nothing: 'Output 160' at y 12718 on db0dc162), up almost to the top edge:
       // each drag gains more than the new height streamed in while it ran.

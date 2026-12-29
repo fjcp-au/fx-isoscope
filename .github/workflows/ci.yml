@@ -275,7 +275,7 @@ jobs:
       boot: ${{ fromJSON(needs.plan.outputs.tail).boot }}
       parts: ${{ fromJSON(needs.plan.outputs.tail).parts }}
       filter: ${{ inputs.filter }}
-      # it starts after the build (49 min), so the two fit 120 min: the build is ready at once, and its tests are light
-      job_minutes: 60
+      # it starts after the build (49 min), so the two fit 120 min: the build is ready at once; unit then iPad took about 15 min in the first real run, so its tests get 25
+      job_minutes: 70
       wait_minutes: 2
-      tests_minutes: 15
+      tests_minutes: 25

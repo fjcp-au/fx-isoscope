@@ -567,14 +567,21 @@ class DemoUITestCase: XCTestCase {
   /// keyboard after the first key ("Speed up your typing by sliding your finger across the letters",
   /// with a Continue button): every later key is out of reach until it is dismissed. That was the
   /// 020350 typing failure, seen in the element tree of run 52463976051 on a fresh simulator.
-  private func dismissSlideToTypeTip() {
-    let tip = app.staticTexts.containing(
+  private var slideToTypeTip: XCUIElement {
+    app.staticTexts.containing(
       NSPredicate(format: "label CONTAINS 'sliding your finger across the letters'")
     ).firstMatch
-    guard tip.exists else { return }
+  }
+
+  private func dismissSlideToTypeTip() {
+    guard slideToTypeTip.exists else { return }
     let proceed = app.buttons["Continue"]
     if proceed.exists { proceed.tap() }
   }
+
+  /// Set once the first key of the run has been looked at: the tip comes up on that key and
+  /// swallows it (run 52468087723 typed "b\ncd" for "ab\ncd"), so it is typed again.
+  nonisolated(unsafe) private static var firstKeyChecked = false
 
   /// Taps a key once it can be hit. On GitHub's slow runner the keyboard went out of reach
   /// right after the first key ("Computed hit point {-1, -1}") and the rest of the word went
@@ -599,6 +606,15 @@ class DemoUITestCase: XCTestCase {
       return false
     }
     key.tap()
+    if !Self.firstKeyChecked {
+      Self.firstKeyChecked = true
+      let tipCame = eventually(1.5) { slideToTypeTip.exists }
+      if tipCame {
+        dismissSlideToTypeTip()
+        let back = eventually { key.exists && key.isHittable }
+        if back { key.tap() }
+      }
+    }
     return true
   }
 

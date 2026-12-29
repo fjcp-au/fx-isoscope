@@ -217,6 +217,9 @@ jobs:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
       # so the steps' output shows as it is written, not when a buffer fills
       PYTHONUNBUFFERED: "1"
+      # xcodebuild hands TEST_RUNNER_* to the UI tests (prefix dropped): they read
+      # FX_ON_GITHUB to allow speed tests more time on this slow runner
+      TEST_RUNNER_FX_ON_GITHUB: "1"
     defaults:
       run:
         working-directory: fx-isoscope

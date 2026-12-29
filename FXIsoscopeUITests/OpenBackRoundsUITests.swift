@@ -11,16 +11,17 @@ import XCTest
 /// does, and only on the user's approval.
 final class OpenBackRoundsUITests: DemoUITestCase {
   private static let rounds = 30
-  /// 30 s a round, not 10: on GitHub's slow runner a round took 11.2 s (open 6.6 s, back
-  /// 4.7 s). The fault this hunts waited 60 s, so 30 s still catches it.
-  private static let allowance: TimeInterval = 30
+  /// 10 s a round on a Mac; 15 s on GitHub's slow runner, where a round took 11.2 s (open
+  /// 6.6 s, back 4.7 s). `ci.yml` sets `FX_ON_GITHUB` there (as `TEST_RUNNER_FX_ON_GITHUB`).
+  private static let allowance: TimeInterval =
+    ProcessInfo.processInfo.environment["FX_ON_GITHUB"] == nil ? 10 : 15
   /// One line per round, attached in teardown: a failed assert stops the test
   /// (`continueAfterFailure` is off), and a `defer` isn't sure to run then.
   private var times: [String] = []
 
   func testOpenAndBackThirtyTimesEachRoundUnderTenSeconds() {
     // Thirty rounds outlast `xcode-test`'s two-minute default allowance.
-    executionTimeAllowance = 1500
+    executionTimeAllowance = 900
     launch()
     let title = "Publish hardening"
     let back = app.navigationBars.buttons.element(boundBy: 0)

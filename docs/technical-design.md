@@ -732,7 +732,7 @@ What it does is in `functional-design.md`, under the same heading.
 - **Removed:** `HarnessConnection.setEmergency(_:location:stamp:)` and `setEmergency(_:for:)`; `EmergencyStatus`'s `useTitle`, `leaveTitle` and `offer`; `HarnessScreen.fileDeleteSwipe`, `emergencyButton` and `inactiveStopItems`; `SleepChoices`.
 - **The bin target:** `binTarget` passes `file:` from the summary's or conversation's `about`, so a file agent's Move to Bin still says the file stays.
 - **Tests:** `AgentMenuPlanTests` (the plan, the shells' limit, Receive Mail, a microspace's mail); `AgentStopTests` (`theAgentMenuMatchesTheMacs`, `allThreeShowAndTheStopGreysThem`, `anOlderHarnessOffersOnlyStopNow`, `anInactiveRowsCarryOnIsLiveOnlyWhenStopped`); `HarnessPauseTests` (`keepAwakeSendsOnlyAChange`).
-  - UI: `MenuAndHeadingUITests` (a running agent's row menu; the Settings, Auditor filter and Pacer headings in title style, each with a screenshot); `AgentUITests.testTheOptionsHaveTheMacsItemsAndSleepWakeAndKeepAwakeWork`; `WindowListUITests.testAFileRowHasNoBinSwipe`, `testAFilesAgentsRowHasABinSwipe`.
+  - UI: `MenuAndHeadingUITests` (a running agent's row menu; the Settings, Auditor filter and Pacer headings in title style, each with a screenshot); `AgentUITests.testTheOptionsHaveTheMacsItemsAndSleepWakeAndKeepAwakeWork`; `WindowListUITests.testAFileRowHasNoBinSwipeButItsAgentsRowHasOne`.
 
 
 ## Opening files (harmonise isos-8)

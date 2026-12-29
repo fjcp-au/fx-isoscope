@@ -253,6 +253,10 @@ jobs:
       boot: ${{ matrix.boot }}
       parts: ${{ matrix.parts }}
       filter: ${{ inputs.filter }}
+      # these lanes run beside the build, so they alone must fit 120 min: the steps' limits add up to about 104
+      job_minutes: 110
+      wait_minutes: 24
+      tests_minutes: ${{ inputs.filter != '' && 25 || 40 }}
 
   # 022414: the unit tests and the iPad class, the lightest lane. GitHub gives the account 5 Macs at once and the
   # build takes one, so only 4 lanes start with it: this one starts when the build job has ended and its Mac is free.
@@ -271,3 +275,7 @@ jobs:
       boot: ${{ fromJSON(needs.plan.outputs.tail).boot }}
       parts: ${{ fromJSON(needs.plan.outputs.tail).parts }}
       filter: ${{ inputs.filter }}
+      # it starts after the build (49 min), so the two fit 120 min: the build is ready at once, and its tests are light
+      job_minutes: 60
+      wait_minutes: 2
+      tests_minutes: 15

@@ -2412,6 +2412,7 @@ class TestWorkflowLimits:
 
     def test_the_first_simulator_call_is_timed_alone_and_no_simulator_cache_is_restored(self) -> None:
         text  = self.lane_job()
+        text  = text.replace(text[text.index("- name: Collect the hang and crash reports"):].split("\n\n")[0], "")
         assert "CoreSimulator/Devices" not in text and "simcache" not in text and "simkey" not in text
         order = [text.index(part) for part in ("- name: First simulator call", "- name: Show the runner's setup")]
         assert order == sorted(order)

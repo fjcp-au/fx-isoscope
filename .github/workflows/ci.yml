@@ -36,13 +36,18 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  build:
-    runs-on: xcode-27
-    timeout-minutes: 49
+  # 020350, Felix 2026-12-29 16:47: one large Apple Silicon Mac (the M2 Pro, 5 cores, 14 GB), one job: the
+  # build, then the tests, in series (the small runner could not carry the tests)
+  run:
+    runs-on: xcode-27-xlarge
+    timeout-minutes: 240
     env:
       DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
       # so the steps' output shows as it is written, not when a buffer fills
       PYTHONUNBUFFERED: "1"
+      # xcodebuild hands TEST_RUNNER_* to the UI tests (prefix dropped): they read
+      # FX_ON_GITHUB to allow speed tests more time here
+      TEST_RUNNER_FX_ON_GITHUB: "1"
       XCODEGEN_VERSION: 2.49.1
       XCODEGEN_SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
     defaults:
@@ -168,26 +173,12 @@ jobs:
             uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step generic-build --action build-for-testing --suite "$SUITE"
           fi
 
-      # the tests run on another runner, from the build's .xctestrun alone: the products go in one tar, since an
-      # artifact keeps no permissions or links, and an app needs both
-      - name: Pack the build for the tests
+      # AuditTests read this fixture, which only this job's fx-scopekit checkout holds
+      - name: Put the audit fixture where the tests read it
         timeout-minutes: 2
         run: |
-          # AuditTests read this fixture, which only the build job's fx-scopekit checkout holds
           mkdir -p build/Fixtures
           cp ../fx-scopekit/Tests/MacroHarnessTests/Fixtures/audit-session.jsonl build/Fixtures/
-          tar -czf build/build.tar.gz build/DerivedData/Build/Products build/Fixtures
-          ls -l build/build.tar.gz build/DerivedData/Build/Products/*.xctestrun
-
-      - name: Hand the build to the tests
-        timeout-minutes: 2
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: build-for-tests
-          path: fx-isoscope/build/build.tar.gz
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
 
       # a save that fails must not fail the job
       - name: Save the build
@@ -208,83 +199,6 @@ jobs:
             fx-isoscope/build/xcode-test.log
           if-no-files-found: ignore
           retention-days: 7
-
-  test:
-    needs: build
-    runs-on: xcode-27
-    timeout-minutes: 70
-    env:
-      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
-      # so the steps' output shows as it is written, not when a buffer fills
-      PYTHONUNBUFFERED: "1"
-      # xcodebuild hands TEST_RUNNER_* to the UI tests (prefix dropped): they read
-      # FX_ON_GITHUB to allow speed tests more time on this slow runner
-      TEST_RUNNER_FX_ON_GITHUB: "1"
-    defaults:
-      run:
-        working-directory: fx-isoscope
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: fx-isoscope
-          fetch-depth: 0
-
-      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-
-      # 011909: Spotlight indexes every file the build writes, on 3 CPUs and 7 GB that is load the tests cannot spare;
-      # a failure here changes nothing the run needs
-      - name: Stop Spotlight indexing
-        timeout-minutes: 1
-        continue-on-error: true
-        run: sudo -n mdutil -a -i off
-
-      # 011909: Bitwarden's runner tune-up (the services it switches off), each allowed to fail; and Xcode's build system
-      # ignoring a changed file system device or inode number
-      - name: Switch off the runner's background services
-        timeout-minutes: 1
-        continue-on-error: true
-        run: |
-          sudo -n mdutil -a -d || true
-          for service in spotlightknowledged metadata.mds metadata.mds.index metadata.mds.scan; do
-            sudo -n launchctl disable system/com.apple.$service || true
-            sudo -n launchctl bootout system/com.apple.$service || true
-          done
-          sudo -n launchctl bootout system/com.apple.metadata.mdwrite || true
-          for service in ecosystemanalyticsd; do
-            sudo -n launchctl disable system/com.apple.$service || true
-            sudo -n launchctl bootout system/com.apple.$service || true
-          done
-          sudo -n pkill -SIGKILL spotlightknowledged || true
-          sudo -n pkill -SIGKILL -f "Metadata.framework/Versions/A/Support/mds" || true
-          sudo -n pkill -SIGKILL ecosystemd || true
-          defaults write com.apple.dt.XCBuild IgnoreFileSystemDeviceInodeChanges -bool YES || true
-
-      # 011909: run 52264442493 had 70 to 100 MB free before any simulator: what holds the memory, after the services
-      # above are off (the first look, at the machine's size, is before them)
-      - name: Show what holds the memory
-        timeout-minutes: 1
-        continue-on-error: true
-        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step machine
-
-      # 125700: no cache of the simulators' device set: the run that restored one hung before the test runner connected
-      # on macos-26 the first simctl call alone can take minutes while the runtimes mount (runner-images #15247)
-      - name: First simulator call
-        timeout-minutes: 5
-        run: time xcrun simctl list -j devices > /dev/null
-
-      # each part below is its own step with its own limit, so a hang shows where it is;
-      # all of them run xcode-test.py, which holds the only test path; the tests run from the build's .xctestrun alone:
-      # no project is generated or opened and no package is resolved here
-      - name: Get the build
-        timeout-minutes: 2
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: build-for-tests
-          path: fx-isoscope/build
-
-      - name: Unpack the build
-        timeout-minutes: 1
-        run: tar -xzf build/build.tar.gz
 
       # 011909: run 52258386690 starved before its first test (load 276 to 441, 65 MB free, the CoreSimulator volume
       # process on top): CoreSimulator walks every runtime's tree (runner-images #15247). So drop the devices and
@@ -392,7 +306,7 @@ jobs:
           retention-days: 7
 
       - name: Run the tests
-        timeout-minutes: ${{ inputs.filter != '' && 25 || 30 }}
+        timeout-minutes: ${{ inputs.filter != '' && 25 || 150 }}
         env:
           SUITE: ${{ inputs.suite }}
           FILTER: ${{ inputs.filter }}

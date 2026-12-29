@@ -54,6 +54,7 @@ def test_stages_the_ipa_for_the_tag(release, fake, tmp_path, capsys):
     assert "profile covers: home-iphone" in out
     assert "next: publish-iphone" in out
     assert "tmp/ipa/1.13.0/FXIsoscope-1.13.0-27.ipa" in out
+    assert f"serve it: fx-agents-install --serve-iphone {tmp_path}/tmp/ipa/1.13.0/FXIsoscope-1.13.0-27.ipa" in out
     assert "publish-release" not in out
     assert not (tmp_path / "tmp" / "release").exists()
 

@@ -3,7 +3,7 @@
 
 ## Releasing
 
-- 2026-11-23: arch's "publish-iphone only" means stop at publish-iphone (no install-iphone), not skip the GitHub release: 1.142.1 shipped without one until arch noticed. Every release runs `release-ipa` and `publish-release` before `publish-iphone`.
+- 2026-11-23: arch's "publish-iphone only" means stop at publish-iphone (no install-iphone), not skip building the IPA: 1.142.1 shipped without one until arch noticed. Since 2026-12-29 (042905) every release runs `release-ipa` then `publish-iphone`, never `publish-release`: the IPA's profile lists the family's device ids and stays on this laptop (`tmp/ipa/`); a release is the tag alone.
 - 2026-12-10: `git-stash-push` exits 128 (gitignored-mail hint) but still stashes, and leaves the changes staged. To move uncommitted work onto a new branch: `git-restore` with `staged` true, then `git-restore` again, `git-switch` with `create`, then `git-stash-pop` with `index` 0. `git-tag` takes `version` and `message`, not a tag name.
 - 2026-12-10: the filter bar's Active hid idle shells on an agent's screen until 1.216.1 (013930); the user reads that as "missing". The Mac's tree shows only shells and reminders under an agent, and the phone now matches.
 

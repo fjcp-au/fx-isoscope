@@ -1,13 +1,13 @@
 #!/usr/bin/env -S uv run --script
 # ---
-# description: "build FXIsoscope's release asset for the GitHub release of the tag at HEAD: archives in Release and exports the development-signed .ipa (as publish-iphone does, but needing no Tailscale and serving nothing), checks its version is the tag's, says which devices its profile covers, and stages it alone as tmp/ipa/<version>/FXIsoscope-<version>-<build>.ipa (that directory is emptied first). refuses unless HEAD is tagged v<version> and the tracked files are clean. host operation (xcodebuild, signing), local only: the .ipa's profile lists private device ids, so it stays on this laptop (never a GitHub release); tmp/ipa is outside tmp/release, where a release step would look."
+# description: "build FXIsoscope's release .ipa for the tag at HEAD and stage it locally: archives in Release and exports the development-signed .ipa (as publish-iphone does, but needing no Tailscale and serving nothing), checks its version is the tag's, says which devices its profile covers, and stages it alone as tmp/ipa/<version>/FXIsoscope-<version>-<build>.ipa (that directory is emptied first). refuses unless HEAD is tagged v<version> and the tracked files are clean. host operation (xcodebuild, signing), local only: the .ipa's profile lists private device ids, so it stays on this laptop (never a GitHub release); tmp/ipa is outside tmp/release, where a release step would look."
 # args: []
 # timeout:     1800
 # stdout:      the tag, the build steps and any warning lines, the devices the profile covers, then the staged asset and the install command to use; exit 1 on any failure
 # ---
 
 """
-Build and stage FXIsoscope's .ipa for the GitHub release of the tag at HEAD.
+Build FXIsoscope's .ipa for the tag at HEAD and stage it on this laptop only.
 """
 
 import re
@@ -35,7 +35,8 @@ def main() -> int:
         print(f"ERROR: {failure}", file=sys.stderr)
         return 1
     print(f"\nstaged: {staged.relative_to(WORKSPACE_ROOT)}")
-    print(f"next: publish-iphone, then (on the user's word) install-iphone; the .ipa stays local: {staged.relative_to(WORKSPACE_ROOT)}")
+    print("next: publish-iphone, then (on the user's word) install-iphone; the .ipa stays local")
+    print(f"serve it: fx-agents-install --serve-iphone {staged}")
     return 0
 
 

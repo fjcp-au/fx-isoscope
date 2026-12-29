@@ -12,7 +12,7 @@ packages:
   # fx-scopekit, a sibling checkout (fx-agents/scopes/fx-scopekit), never a live one.
   fx-scopekit:
     url: ../fx-scopekit
-    exactVersion: 30.14.0
+    exactVersion: 30.18.0
   # The terminal emulator for harness terminal sessions, pinned exactly to the
   # Mac's version (fx-macroscope's Package.swift: SwiftTerm 2's API is in flux). It runs a
   # build-tool plugin, which each Mac trusts once in Xcode (Trust & Enable); xcodebuild

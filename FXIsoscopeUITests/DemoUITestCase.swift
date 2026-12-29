@@ -551,8 +551,15 @@ class DemoUITestCase: XCTestCase {
         } else {
           // The letters page has no hyphen: the numbers page ("more" on the keyboards, two of
           // them on the iPad's) does; "more" goes back.
-          app.keys["more"].firstMatch.tap()
-          app.keys["-"].firstMatch.tap()
+          // The page change takes a moment (on a GitHub runner the hyphen wasn't there
+          // yet when it was looked for, 022414): tap "more" until the hyphen shows, up to
+          // three times, each time waiting for it.
+          let hyphen = app.keys["-"].firstMatch
+          for _ in 0..<3 where !hyphen.exists {
+            app.keys["more"].firstMatch.tap()
+            if eventually(2, { hyphen.exists }) { break }
+          }
+          hyphen.tap()
           app.keys["more"].firstMatch.tap()
         }
       default:

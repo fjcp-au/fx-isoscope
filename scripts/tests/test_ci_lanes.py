@@ -22,7 +22,7 @@ def ui_test_classes() -> set[str]:
     found = set()
     for path in (ROOT / "FXIsoscopeUITests").glob("*.swift"):
         found |= set(re.findall(r"^(?:final )?class (\w+UITests?)\b", path.read_text(encoding="utf-8"), re.M))
-    return found - {HELPER, IPAD}
+    return found - {HELPER, *CONFIG["by_hand"]["classes"]}
 
 
 def plan(suite: str = "all", filter: str = "") -> LANES.Plan:
@@ -38,9 +38,15 @@ class TestCoverage:
     def test_at_most_five_lanes(self) -> None:
         assert len(CONFIG["lanes"]) <= 5
 
-    def test_the_ipad_class_and_the_unit_tests_are_each_in_a_lane(self) -> None:
+    def test_the_unit_tests_are_in_one_lane_and_the_ipad_is_in_none(self) -> None:
         assert sum(bool(entry.get("unit")) for entry in CONFIG["lanes"]) == 1
-        assert sum(bool(entry.get("ipad")) for entry in CONFIG["lanes"]) == 1
+        assert not any(entry.get("ipad") for entry in CONFIG["lanes"])
+
+    def test_the_by_hand_classes_are_in_no_lane_and_say_how_to_run_them(self) -> None:
+        listed = {name for entry in CONFIG["lanes"] for name in entry.get("classes", [])}
+        assert listed.isdisjoint(CONFIG["by_hand"]["classes"])
+        assert {"StreamLoadUITests", "OpenBackRoundsUITests", IPAD} <= set(CONFIG["by_hand"]["classes"])
+        assert "only" in CONFIG["by_hand"]["how"]
 
 
 class TestPlan:
@@ -53,13 +59,13 @@ class TestPlan:
         lane = plan().lanes[0]
         assert lane["boot"] == "ui-1"
         assert json.loads(lane["parts"]) == [{"only": "FXIsoscopeUITests/WindowListUITests,FXIsoscopeUITests/ShownCardUITests,"
-                                                      "FXIsoscopeUITests/RowIconsUITests,FXIsoscopeUITests/StreamLoadUITests"}]
+                                                      "FXIsoscopeUITests/RowIconsUITests,FXIsoscopeUITests/OneLevelUITests"}]
 
-    def test_the_tail_lane_runs_the_unit_tests_then_the_ipad_and_is_not_in_the_matrix(self) -> None:
+    def test_the_tail_lane_runs_the_unit_tests_alone_and_is_not_in_the_matrix(self) -> None:
         lane = plan().tail
         assert lane not in plan().lanes
         assert lane["boot"] == "unit"
-        assert json.loads(lane["parts"]) == [{"suite": "unit"}, {"suite": "ipad"}]
+        assert json.loads(lane["parts"]) == [{"suite": "unit"}]
 
     @pytest.mark.parametrize("suite, build", [("unit", "FXIsoscopeTests"), ("ui-1", "FXIsoscopeUITests"),
                                               ("ui-2", "FXIsoscopeUITests"), ("ipad", "FXIsoscopeUITests")])

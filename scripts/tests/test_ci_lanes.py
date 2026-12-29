@@ -47,7 +47,7 @@ class TestPlan:
     def test_all_builds_both_targets_and_has_a_lane_each(self) -> None:
         result = plan()
         assert result.build_only == "FXIsoscopeTests,FXIsoscopeUITests"
-        assert [lane["name"] for lane in result.lanes] == [entry["name"] for entry in CONFIG["lanes"]]
+        assert [lane["name"] for lane in result.lanes] + [result.tail["name"]] == [entry["name"] for entry in CONFIG["lanes"]]
 
     def test_a_ui_lane_boots_the_iphone_and_runs_its_classes_in_one_call(self) -> None:
         lane = plan().lanes[0]
@@ -55,8 +55,9 @@ class TestPlan:
         assert json.loads(lane["parts"]) == [{"only": "FXIsoscopeUITests/WindowListUITests,FXIsoscopeUITests/ShownCardUITests,"
                                                       "FXIsoscopeUITests/RowIconsUITests,FXIsoscopeUITests/StreamLoadUITests"}]
 
-    def test_the_last_lane_runs_the_unit_tests_then_the_ipad(self) -> None:
-        lane = plan().lanes[-1]
+    def test_the_tail_lane_runs_the_unit_tests_then_the_ipad_and_is_not_in_the_matrix(self) -> None:
+        lane = plan().tail
+        assert lane not in plan().lanes
         assert lane["boot"] == "unit"
         assert json.loads(lane["parts"]) == [{"suite": "unit"}, {"suite": "ipad"}]
 
@@ -77,6 +78,10 @@ class TestPlan:
         assert result.build_only == "FXIsoscopeUITests/AgentUITests,FXIsoscopeUITests/StatesUITests"
         assert result.lanes[0]["boot"] == "ui-1"
 
+    def test_an_ipad_filter_boots_the_ipad(self) -> None:
+        assert plan("all", IPAD).lanes[0]["boot"] == "ipad"
+        assert plan("all", f"FXIsoscopeUITests/{IPAD}").lanes[0]["boot"] == "ipad"
+
     def test_a_ui_filter_boots_the_iphone(self) -> None:
         assert plan("all", "FXIsoscopeUITests/AgentUITests").lanes[0]["boot"] == "ui-1"
 
@@ -84,9 +89,13 @@ class TestPlan:
         with pytest.raises(SystemExit):
             plan("everything")
 
-    def test_the_outputs_are_two_lines(self) -> None:
-        text = plan("unit").to_outputs()
-        assert text.splitlines()[0].startswith("matrix={") and text.splitlines()[1] == "build_only=FXIsoscopeTests"
+    def test_only_the_all_plan_has_a_tail(self) -> None:
+        assert plan("unit").tail is None and plan("all", "AgentUITests").tail is None
+
+    def test_the_outputs_are_three_lines(self) -> None:
+        lines = plan("unit").to_outputs().splitlines()
+        assert lines[0].startswith("matrix={") and lines[1] == "tail=" and lines[2] == "build_only=FXIsoscopeTests"
+        assert plan().to_outputs().splitlines()[1].startswith('tail={"name"')
 
     def test_main_prints_the_outputs(self, capsys: pytest.CaptureFixture[str]) -> None:
         assert LANES.main(["unit"]) == 0

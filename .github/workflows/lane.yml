@@ -1,0 +1,311 @@
+name: lane
+
+# 022414: one lane of ci.yml's run: set up a simulator while the build job runs, take the build as the last
+# set-up step, then run the lane's parts one after another. Called by ci.yml's `lane` and `tail` jobs.
+on:
+  workflow_call:
+    inputs:
+      name:
+        description: The lane's name (its artifacts and its heartbeat status are named after it)
+        type: string
+        required: true
+      boot:
+        description: The suite whose simulator is started first (unit, ui-1 or ipad)
+        type: string
+        required: true
+      parts:
+        description: The lane's parts as a JSON list of {only} or {suite}, run one after another
+        type: string
+        required: true
+      filter:
+        description: ci.yml's filter input, which gives the lane's tests a shorter limit
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+  statuses: write
+  actions: read
+
+jobs:
+  lane:
+    name: ${{ inputs.name }}
+    runs-on: xcode-27
+    timeout-minutes: 70
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_27.0.app/Contents/Developer
+      # so the steps' output shows as it is written, not when a buffer fills
+      PYTHONUNBUFFERED: "1"
+      # xcodebuild hands TEST_RUNNER_* to the UI tests (prefix dropped): they read
+      # FX_ON_GITHUB to allow speed tests more time on this slow runner
+      TEST_RUNNER_FX_ON_GITHUB: "1"
+    defaults:
+      run:
+        working-directory: fx-isoscope
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: fx-isoscope
+          fetch-depth: 0
+
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      # 011909: Spotlight indexes every file the build writes, on 3 CPUs and 7 GB that is load the tests cannot spare;
+      # a failure here changes nothing the run needs
+      - name: Stop Spotlight indexing
+        timeout-minutes: 1
+        continue-on-error: true
+        run: sudo -n mdutil -a -i off
+
+      # 011909: Bitwarden's runner tune-up (the services it switches off), each allowed to fail; and Xcode's build system
+      # ignoring a changed file system device or inode number
+      - name: Switch off the runner's background services
+        timeout-minutes: 1
+        continue-on-error: true
+        run: |
+          sudo -n mdutil -a -d || true
+          for service in spotlightknowledged metadata.mds metadata.mds.index metadata.mds.scan; do
+            sudo -n launchctl disable system/com.apple.$service || true
+            sudo -n launchctl bootout system/com.apple.$service || true
+          done
+          sudo -n launchctl bootout system/com.apple.metadata.mdwrite || true
+          for service in ecosystemanalyticsd; do
+            sudo -n launchctl disable system/com.apple.$service || true
+            sudo -n launchctl bootout system/com.apple.$service || true
+          done
+          sudo -n pkill -SIGKILL spotlightknowledged || true
+          sudo -n pkill -SIGKILL -f "Metadata.framework/Versions/A/Support/mds" || true
+          sudo -n pkill -SIGKILL ecosystemd || true
+          defaults write com.apple.dt.XCBuild IgnoreFileSystemDeviceInodeChanges -bool YES || true
+
+      # 011909: run 52264442493 had 70 to 100 MB free before any simulator: what holds the memory, after the services
+      # above are off (the first look, at the machine's size, is before them)
+      - name: Show what holds the memory
+        timeout-minutes: 1
+        continue-on-error: true
+        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step machine
+
+      # 125700: no cache of the simulators' device set: the run that restored one hung before the test runner connected
+      # on macos-26 the first simctl call alone can take minutes while the runtimes mount (runner-images #15247)
+      - name: First simulator call
+        timeout-minutes: 5
+        run: time xcrun simctl list -j devices > /dev/null
+
+      # 011909: CoreSimulator walks every runtime's tree (runner-images #15247), so drop the devices and runtimes the
+      # suites never use; each in its own timed step, a failure changes nothing. 022414: the lane builds nothing,
+      # so this can run while the build job does
+      - name: Delete the simulators the tests do not use
+        timeout-minutes: 2
+        continue-on-error: true
+        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step trim-devices
+
+      - name: Delete the simulator runtimes the tests do not use
+        timeout-minutes: 3
+        continue-on-error: true
+        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step trim-runtimes
+
+      - name: Show the runner's setup
+        timeout-minutes: 1
+        continue-on-error: true
+        run: |
+          echo "image: ${ImageOS:-?} ${ImageVersion:-?}"
+          xcodebuild -version
+          xcrun simctl list runtimes
+          xcrun simctl list devices available
+
+      # each part below is its own step with its own limit, so a hang shows where it is;
+      # all of them run xcode-test.py, which holds the only test path; the tests run from the build's .xctestrun alone:
+      # no project is generated or opened and no package is resolved here
+      - name: Start the simulator
+        timeout-minutes: 3
+        env:
+          BOOT: ${{ inputs.boot }}
+        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step boot --suite "$BOOT"
+
+      - name: Wait for the simulator
+        timeout-minutes: 10
+        id: booted
+        env:
+          BOOT: ${{ inputs.boot }}
+        run: uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner --step simulator --suite "$BOOT"
+
+      # 020350: run 52360933201 (ipad) still had a load of 614 at its first test after the simulator's own jobs were
+      # stripped: the biggest users left were the simulator's diagnosticd and apsd, the host's diagnosticd, spindump and
+      # ReportCrash. Stop what the tests do not use, print what was stopped, then wait (up to 3 min) for the load to fall.
+      # Every call may fail, none changes the result.
+      - name: Calm the host and the simulator before the tests
+        timeout-minutes: 6
+        continue-on-error: true
+        run: |
+          mkdir -p build
+          exec > >(tee build/calm.log) 2>&1
+          udid=$(xcrun simctl list devices booted | grep -Eo '[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}' | head -n 1)
+          echo "booted simulator: ${udid:-none}"
+          echo "load before: $(sysctl -n vm.loadavg)"
+          echo "== the simulator's jobs before =="
+          [ -n "$udid" ] && xcrun simctl spawn "$udid" launchctl list | awk '{print $3}' | sort | head -n 400
+          echo "== top by CPU before =="
+          ps -Ao pid,pcpu,rss,comm -r | head -n 25 | cut -c1-200
+          for service in com.apple.ReportCrash.Root com.apple.ReportCrash.Self com.apple.ReportCrash.SafetyNet \
+                         com.apple.spindump_agent com.apple.spindump com.apple.crashreportcopymobile; do
+            sudo -n launchctl disable system/$service 2>&1 | head -n 1 || true
+            sudo -n launchctl bootout system/$service 2>&1 | head -n 1 || true
+          done
+          sudo -n launchctl bootout gui/$(id -u)/com.apple.ReportCrash 2>&1 | head -n 1 || true
+          sudo -n pkill -9 -x spindump || true
+          sudo -n pkill -9 -x ReportCrash || true
+          if [ -n "$udid" ]; then
+            for service in com.apple.apsd com.apple.diagnosticd com.apple.analyticsd com.apple.symptomsd \
+                           com.apple.trustd.agent com.apple.CrashReporterSupportHelper com.apple.ReportCrash \
+                           com.apple.nsurlsessiond com.apple.duetexpertd com.apple.coreduetd com.apple.biomed; do
+              xcrun simctl spawn "$udid" launchctl disable system/$service 2>&1 | head -n 1 || true
+              xcrun simctl spawn "$udid" launchctl bootout system/$service 2>&1 | head -n 1 || true
+              echo "simulator service $service: stopped"
+            done
+          fi
+          for i in $(seq 1 18); do
+            load=$(sysctl -n vm.loadavg | awk '{print int($2)}')
+            echo "wait $i: load $load, simulator processes $(ps -Ao comm | grep -c CoreSimulator/Profiles || true)"
+            [ "$load" -lt 30 ] && break
+            sudo -n pkill -9 -x spindump || true
+            sleep 10
+          done
+          echo "load after: $(sysctl -n vm.loadavg)"
+          ps -Ao pid,pcpu,rss,comm -r | head -n 25 | cut -c1-200
+          echo "== the simulator's jobs after =="
+          [ -n "$udid" ] && xcrun simctl spawn "$udid" launchctl list | awk '{print $3}' | sort | head -n 400
+
+      - name: Keep what the calm-down step printed
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: calm-${{ inputs.name }}
+          path: fx-isoscope/build/calm.log
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # 022414: the last set-up step. It ends when the build job's file is in the run, or fails when the build job
+      # failed or was cancelled (so a failed build ends every lane within seconds), or after 25 min (the build's own
+      # limit is 49 min, but its Mac may start late when other runs of the account hold the 5). It prints the build
+      # job's state each minute
+      - name: Wait for the build
+        timeout-minutes: 30
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          deadline=$((SECONDS + 25 * 60))
+          shown=-60
+          while true; do
+            files=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" --jq '[.artifacts[] | select(.name == "build-for-tests")] | length')
+            if [ "$files" != "0" ]; then echo "the build is ready after $SECONDS s"; break; fi
+            state=$(gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/jobs?per_page=100" --jq '[.jobs[] | select(.name == "build")][0] | "\(.status // "waiting") \(.conclusion // "")"')
+            build=$(awk '{print $2}' <<< "$state")
+            if [ "$SECONDS" -ge $((shown + 60)) ]; then echo "after $SECONDS s the build job is: $state"; shown=$SECONDS; fi
+            case "$build" in
+              failure|cancelled|timed_out|skipped) echo "the build job ended: $build"; exit 1 ;;
+            esac
+            if [ "$SECONDS" -ge "$deadline" ]; then echo "no build after 25 min"; exit 1; fi
+            sleep 10
+          done
+
+      - name: Get the build
+        timeout-minutes: 2
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-for-tests
+          path: fx-isoscope/build
+
+      - name: Unpack the build
+        timeout-minutes: 1
+        run: tar -xzf build/build.tar.gz
+
+      # the lane's parts one after another: a class list (one call), the unit suite, or the iPad class (its own boot).
+      # a part that fails does not stop the next; the step fails at the end
+      - name: Run the tests
+        timeout-minutes: ${{ inputs.filter != '' && 25 || 45 }}
+        env:
+          LANE: ${{ inputs.name }}
+          PARTS: ${{ inputs.parts }}
+          FILTER: ${{ inputs.filter }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          post() {
+            last=$(tail -n 1 build/xcode-test.log 2>/dev/null | tr -cd '[:print:]' | tr -d '"\\' | cut -c1-50)
+            load=$(sysctl -n vm.loadavg | awk '{print $2}')
+            free=$(vm_stat | awk '/Pages free/ {printf "%d", $3 * 16384 / 1048576}')
+            comp=$(vm_stat | awk '/occupied by compressor/ {printf "%d", $5 * 16384 / 1048576}')
+            swap=$(sysctl -n vm.swapusage | awk '{print $6}')
+            curl -s --max-time 10 -X POST -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" \
+              -d "{\"state\":\"$1\",\"context\":\"heartbeat-$LANE\",\"description\":\"load $load free ${free}MB comp ${comp}MB swap $swap: $last\"}" > /dev/null || true
+          }
+          heartbeat() {
+            while sleep 30; do post pending; done
+          }
+          heartbeat &
+          beat=$!
+          # the last status carries the step's result; a runner that dies leaves its last pending one
+          # 020350: who uses the CPU while the tests run, every 30 s, kept as an artifact (the app, or the machine?)
+          sampler() {
+            while sleep 30; do
+              { date; sysctl -n vm.loadavg; ps -Ao pid,pcpu,rss,etime,comm -r | head -n 15 | cut -c1-200; } >> build/sampler.log
+            done
+          }
+          sampler &
+          samp=$!
+          trap 'code=$?; kill $beat $samp; if [ $code -eq 0 ]; then post success; else post failure; fi' EXIT
+          xt=(uv run --python 3.14 --script .microspace/reported-scripts/xcode-test.py --runner)
+          limit=()
+          if [ -n "$FILTER" ]; then limit=(--limit 24); fi
+          mkdir -p build/results
+          failed=0
+          n=0
+          while read -r part; do
+            n=$((n + 1))
+            only=$(jq -r '.only // empty' <<< "$part")
+            suite=$(jq -r '.suite // empty' <<< "$part")
+            if [ "$suite" = ipad ]; then
+              xcrun simctl shutdown all || true
+              "${xt[@]}" --step boot --suite ipad
+              "${xt[@]}" --step simulator --suite ipad
+            fi
+            if [ -n "$only" ]; then select=(--only "$only"); else select=(--suite "$suite"); fi
+            "${xt[@]}" "${limit[@]}" --action test-without-building "${select[@]}" || failed=1
+            if [ -d build/tests.xcresult ]; then mv build/tests.xcresult "build/results/part-$n.xcresult"; fi
+          done < <(jq -c '.[]' <<< "$PARTS")
+          exit $failed
+
+      # a step killed at its limit may not have shut its simulators down
+      - name: Shut the simulators down
+        timeout-minutes: 2
+        id: shutdown
+        if: always()
+        continue-on-error: true
+        run: xcrun simctl shutdown all
+
+      # 020350: hang and crash reports of the host and of the simulators (spindump's, the app's), for the tester to read
+      - name: Collect the hang and crash reports
+        timeout-minutes: 2
+        if: always()
+        continue-on-error: true
+        run: |
+          mkdir -p build/reports/host build/reports/simulators
+          cp -R ~/Library/Logs/DiagnosticReports/. build/reports/host/ 2>/dev/null || true
+          cp -R /Library/Logs/DiagnosticReports/. build/reports/host/ 2>/dev/null || true
+          for dir in ~/Library/Developer/CoreSimulator/Devices/*/data/Library/Logs/CrashReporter; do
+            [ -d "$dir" ] && cp -R "$dir"/. build/reports/simulators/ 2>/dev/null || true
+          done
+          ls -R build/reports | head -n 60
+
+      - name: Keep the log and results
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: xcode-test-${{ inputs.name }}
+          path: |
+            fx-isoscope/build/xcode-test.log
+            fx-isoscope/build/results
+            fx-isoscope/build/sampler.log
+            fx-isoscope/build/reports
+          if-no-files-found: ignore
+          retention-days: 7

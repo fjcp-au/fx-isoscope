@@ -1,6 +1,6 @@
 """
 Plan one ci.yml run: which lanes of tests it runs and which targets its one build makes.
-Prints `matrix=` and `build_only=` lines for $GITHUB_OUTPUT. Standard library only.
+Prints `matrix=`, `tail=` and `build_only=` lines for $GITHUB_OUTPUT. Standard library only.
 """
 
 import json
@@ -10,14 +10,16 @@ from dataclasses import dataclass
 from pathlib     import Path
 from typing      import Self
 
-LANES_FILE:  Path = Path(__file__).resolve().parent.parent / ".github" / "ci-lanes.json"
-SINGLE:      dict[str, str] = {"unit": "unit", "ui-1": "ui-1", "ui-2": "ui-2", "ipad": "ipad"}
+LANES_FILE: Path = Path(__file__).resolve().parent.parent / ".github" / "ci-lanes.json"
+SINGLE:     dict[str, str] = {"unit": "unit", "ui-1": "ui-1", "ui-2": "ui-2", "ipad": "ipad"}
+IPAD_CLASS: str = "IPadLayoutUITests"
 
 
 @dataclass(frozen=True)
 class Plan:
     build_only: str
     lanes:      list[dict[str, str]]
+    tail:       dict[str, str] | None = None
 
     @classmethod
     def from_inputs(cls, suite: str, filter: str, config: dict) -> Self:
@@ -25,17 +27,26 @@ class Plan:
         if filter:
             names = [name if "/" in name else f"{ui}/{name}" for name in re.split(r"[|,]", filter) if name]
             only  = ",".join(names)
-            boot  = unit if all(name.split("/")[0] == unit for name in names) else "ui-1"
-            return cls(only, [lane("filter", boot, [{"only": only}])])
+            return cls(only, [lane("filter", boot_of(names, unit, ui), [{"only": only}])])
         if suite in SINGLE:
             only = unit if suite == "unit" else ui
             return cls(only, [lane(suite, suite, [{"suite": suite}])])
         if suite != "all":
             raise SystemExit(f"error: no suite {suite!r}: all, unit, ui-1, ui-2 or ipad")
-        return cls(f"{unit},{ui}", [lane_of(entry, unit, ui) for entry in config["lanes"]])
+        planned = [lane_of(entry, unit, ui) for entry in config["lanes"]]
+        tails   = [made for made, entry in zip(planned, config["lanes"]) if entry.get("unit") or entry.get("ipad")]
+        return cls(f"{unit},{ui}", [made for made in planned if made not in tails], tails[0] if tails else None)
 
     def to_outputs(self) -> str:
-        return f"matrix={json.dumps({'include': self.lanes})}\nbuild_only={self.build_only}\n"
+        return (f"matrix={json.dumps({'include': self.lanes})}\n"
+                f"tail={json.dumps(self.tail) if self.tail else ''}\n"
+                f"build_only={self.build_only}\n")
+
+
+def boot_of(names: list[str], unit: str, ui: str) -> str:
+    if all(name.split("/")[0] == unit for name in names):
+        return "unit"
+    return "ipad" if all(name == f"{ui}/{IPAD_CLASS}" for name in names) else "ui-1"
 
 
 def lane(name: str, boot: str, parts: list[dict[str, str]]) -> dict[str, str]:

@@ -917,6 +917,11 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
     - the second run (52222047727) built with no simulator in 8 min, then the boot step hit its 10 min limit with no output between the last two lines
         - `simctl` kept silent when a call timed out (`SIMCTL_TIMEOUT` 120 s), so the boot step's calls could each stall unseen
         - a `simctl` call that takes `SLOW_SIMCTL` or more, or gets no answer, now prints a line, with a load sample after a silent one
+    - **the build job reuses the last good build (124135):** it restores `build/DerivedData`, puts each unchanged file's old date back, and builds, so Xcode compiles only what changed
+        - **dates:** `scripts/restore-mtimes.py` (copied from fx-macroscope) keeps one list per checkout, `source-times-isoscope.json` and `source-times-scopekit.json`, inside `build/DerivedData`
+        - **what saves:** only a good build of `suite` `all` with no `filter`; any other run builds one target only and would save a part under the full key
+        - **key:** OS, Xcode path, hash of `project.yml`, commit; a restore matches the same without the commit
+        - **`no-cache`:** an input of the Actions page; true skips the restore, for a cache that is suspected
     - four free changes for the simulator's start (Felix, 2026-12-28 15:47; the limits stay)
         - **start it, then wait:** `--step boot` asks for the boot and returns, and `--step simulator` waits for it
         - **not during the build:** run 52228685203 started it during the no-simulator build, and its processes starved the runner (load 485, 91 MB free, build over its limit), so it starts after the build

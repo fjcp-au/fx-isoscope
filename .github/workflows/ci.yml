@@ -33,6 +33,10 @@ on:
         description: "One test class or test, or several separated by commas or by | (FXIsoscopeUITests/AgentUITests,FXIsoscopeUITests/StatesUITests, or AgentUITests|StatesUITests; a name with no / is a class of FXIsoscopeUITests), instead of the suite; each run has its own 25 min cap, so a suite too big for one runner is run as several of these; it builds only that test's target, with a 15 min build and a 25 min test"
         type: string
         default: ""
+      no-cache:
+        description: true skips restoring the last build, so the build starts from nothing (for a suspect cache)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -99,15 +103,24 @@ jobs:
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xcodegen-dist"
           echo "$RUNNER_TEMP/xcodegen-dist/xcodegen/bin" >> "$GITHUB_PATH"
 
-      # 011909: restore and save apart, so the save also runs after a failed run (actions/cache saves only on success,
-      # and every run so far failed, so nothing was ever saved)
+      # 124135: reuse the last good build. Restore and save apart, so that only a good build of the whole cycle is saved;
+      # the next step puts each unchanged file's old date back, so Xcode compiles only what changed
       - uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         id: derived
+        if: inputs.no-cache != true
         with:
           path: fx-isoscope/build/DerivedData
-          key: derived-data-${{ runner.os }}-${{ hashFiles('fx-isoscope/project.yml') }}-${{ github.sha }}
+          key: derived-data-${{ runner.os }}-${{ env.DEVELOPER_DIR }}-${{ hashFiles('fx-isoscope/project.yml') }}-${{ github.sha }}
           restore-keys: |
-            derived-data-${{ runner.os }}-${{ hashFiles('fx-isoscope/project.yml') }}-
+            derived-data-${{ runner.os }}-${{ env.DEVELOPER_DIR }}-${{ hashFiles('fx-isoscope/project.yml') }}-
+
+      # 124135: python3 (standard library only), as the script's header says; before the project is generated, which
+      # is untracked and so never seen by the script
+      - name: Put the saved file dates back
+        if: steps.derived.outputs.cache-matched-key != ''
+        run: |
+          python3 -I scripts/restore-mtimes.py --root . --restore build/DerivedData/source-times-isoscope.json
+          python3 -I scripts/restore-mtimes.py --root ../fx-scopekit --restore build/DerivedData/source-times-scopekit.json
 
       # the machine's size first: GitHub's set-up names the image, not the hardware (011909)
       - name: Show the machine's size
@@ -166,6 +179,7 @@ jobs:
       # the 3-CPU runner (load 485, run 52228685203). It builds for the generic simulator destination, so the tests
       # of every lane run from its build with `test-without-building`. 022414: it builds the targets of every lane
       - name: Build the app and the tests
+        id: build
         timeout-minutes: ${{ inputs.filter != '' && 16 || 30 }}
         env:
           BUILD_ONLY: ${{ needs.plan.outputs.build_only }}
@@ -215,15 +229,25 @@ jobs:
           retention-days: 1
           if-no-files-found: error
 
-      # a save that fails must not fail the job
+      # 124135: the dates of the files this build used, kept beside it for the next run
+      - name: Record the file dates for the next run
+        timeout-minutes: 2
+        if: steps.build.outcome == 'success' && inputs.suite == 'all' && inputs.filter == ''
+        run: |
+          python3 -I scripts/restore-mtimes.py --root . --save build/DerivedData/source-times-isoscope.json
+          python3 -I scripts/restore-mtimes.py --root ../fx-scopekit --save build/DerivedData/source-times-scopekit.json
+
+      # 124135: only a good build of the whole cycle is saved: any other suite or a filter builds one target only, and
+      # would save a part under the full key. A rerun on the same commit finds the key taken: the save warns, the job
+      # goes on. A save that fails must not fail the job
       - name: Save the build
         timeout-minutes: 2
-        if: always() && steps.derived.outputs.cache-hit != 'true'
+        if: steps.build.outcome == 'success' && inputs.suite == 'all' && inputs.filter == '' && steps.derived.outputs.cache-hit != 'true'
         continue-on-error: true
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: fx-isoscope/build/DerivedData
-          key: derived-data-${{ runner.os }}-${{ hashFiles('fx-isoscope/project.yml') }}-${{ github.sha }}
+          key: derived-data-${{ runner.os }}-${{ env.DEVELOPER_DIR }}-${{ hashFiles('fx-isoscope/project.yml') }}-${{ github.sha }}
 
       - name: Keep the log and results
         if: always()

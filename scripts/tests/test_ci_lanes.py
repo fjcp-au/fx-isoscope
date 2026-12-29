@@ -1,0 +1,94 @@
+"""
+Tests for scripts/ci-lanes.py: the lanes of the one GitHub run cover every UI test class exactly once.
+"""
+
+import importlib.util
+import json
+import re
+from pathlib import Path
+
+import pytest
+
+ROOT   = Path(__file__).resolve().parents[2]
+SPEC   = importlib.util.spec_from_file_location("ci_lanes", ROOT / "scripts" / "ci-lanes.py")
+LANES  = importlib.util.module_from_spec(SPEC)
+SPEC.loader.exec_module(LANES)
+CONFIG = json.loads((ROOT / ".github" / "ci-lanes.json").read_text(encoding="utf-8"))
+HELPER = "DemoUITestCase"
+IPAD   = "IPadLayoutUITests"
+
+
+def ui_test_classes() -> set[str]:
+    found = set()
+    for path in (ROOT / "FXIsoscopeUITests").glob("*.swift"):
+        found |= set(re.findall(r"^(?:final )?class (\w+UITests?)\b", path.read_text(encoding="utf-8"), re.M))
+    return found - {HELPER, IPAD}
+
+
+def plan(suite: str = "all", filter: str = "") -> LANES.Plan:
+    return LANES.Plan.from_inputs(suite, filter, CONFIG)
+
+
+class TestCoverage:
+    def test_every_ui_class_is_in_exactly_one_lane(self) -> None:
+        listed = [name for entry in CONFIG["lanes"] for name in entry.get("classes", [])]
+        assert sorted(listed) == sorted(set(listed)), "a class is in two lanes"
+        assert set(listed) == ui_test_classes()
+
+    def test_at_most_five_lanes(self) -> None:
+        assert len(CONFIG["lanes"]) <= 5
+
+    def test_the_ipad_class_and_the_unit_tests_are_each_in_a_lane(self) -> None:
+        assert sum(bool(entry.get("unit")) for entry in CONFIG["lanes"]) == 1
+        assert sum(bool(entry.get("ipad")) for entry in CONFIG["lanes"]) == 1
+
+
+class TestPlan:
+    def test_all_builds_both_targets_and_has_a_lane_each(self) -> None:
+        result = plan()
+        assert result.build_only == "FXIsoscopeTests,FXIsoscopeUITests"
+        assert [lane["name"] for lane in result.lanes] == [entry["name"] for entry in CONFIG["lanes"]]
+
+    def test_a_ui_lane_boots_the_iphone_and_runs_its_classes_in_one_call(self) -> None:
+        lane = plan().lanes[0]
+        assert lane["boot"] == "ui-1"
+        assert json.loads(lane["parts"]) == [{"only": "FXIsoscopeUITests/WindowListUITests,FXIsoscopeUITests/ShownCardUITests,"
+                                                      "FXIsoscopeUITests/RowIconsUITests,FXIsoscopeUITests/StreamLoadUITests"}]
+
+    def test_the_last_lane_runs_the_unit_tests_then_the_ipad(self) -> None:
+        lane = plan().lanes[-1]
+        assert lane["boot"] == "unit"
+        assert json.loads(lane["parts"]) == [{"suite": "unit"}, {"suite": "ipad"}]
+
+    @pytest.mark.parametrize("suite, build", [("unit", "FXIsoscopeTests"), ("ui-1", "FXIsoscopeUITests"),
+                                              ("ui-2", "FXIsoscopeUITests"), ("ipad", "FXIsoscopeUITests")])
+    def test_one_suite_is_one_lane(self, suite: str, build: str) -> None:
+        result = plan(suite)
+        assert result.build_only == build
+        assert len(result.lanes) == 1 and json.loads(result.lanes[0]["parts"]) == [{"suite": suite}]
+
+    def test_a_filter_is_one_lane_building_only_its_target(self) -> None:
+        result = plan("all", "FXIsoscopeTests/ThermalLogTests")
+        assert result.build_only == "FXIsoscopeTests/ThermalLogTests"
+        assert result.lanes == [{"name": "filter", "boot": "unit", "parts": '[{"only": "FXIsoscopeTests/ThermalLogTests"}]'}]
+
+    def test_a_filter_of_bare_class_names_split_at_bars_gets_the_ui_target(self) -> None:
+        result = plan("all", "AgentUITests|StatesUITests")
+        assert result.build_only == "FXIsoscopeUITests/AgentUITests,FXIsoscopeUITests/StatesUITests"
+        assert result.lanes[0]["boot"] == "ui-1"
+
+    def test_a_ui_filter_boots_the_iphone(self) -> None:
+        assert plan("all", "FXIsoscopeUITests/AgentUITests").lanes[0]["boot"] == "ui-1"
+
+    def test_an_unknown_suite_is_refused(self) -> None:
+        with pytest.raises(SystemExit):
+            plan("everything")
+
+    def test_the_outputs_are_two_lines(self) -> None:
+        text = plan("unit").to_outputs()
+        assert text.splitlines()[0].startswith("matrix={") and text.splitlines()[1] == "build_only=FXIsoscopeTests"
+
+    def test_main_prints_the_outputs(self, capsys: pytest.CaptureFixture[str]) -> None:
+        assert LANES.main(["unit"]) == 0
+        assert "build_only=FXIsoscopeTests" in capsys.readouterr().out
+        assert LANES.main(["all", "FXIsoscopeTests/A"]) == 0

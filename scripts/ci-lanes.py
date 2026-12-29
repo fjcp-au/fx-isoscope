@@ -46,7 +46,7 @@ class Plan:
 def boot_of(names: list[str], unit: str, ui: str) -> str:
     if all(name.split("/")[0] == unit for name in names):
         return "unit"
-    return "ipad" if all(name == f"{ui}/{IPAD_CLASS}" for name in names) else "ui-1"
+    return "ipad" if all(name.split("/")[:2] == [ui, IPAD_CLASS] for name in names) else "ui-1"
 
 
 def lane(name: str, boot: str, parts: list[dict[str, str]]) -> dict[str, str]:

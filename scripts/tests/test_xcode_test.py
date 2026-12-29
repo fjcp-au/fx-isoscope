@@ -2338,6 +2338,28 @@ class TestWorkflowLimits:
     def lane_job(self) -> str:
         return self.LANE.read_text(encoding="utf-8")
 
+    def call(self, name: str) -> dict[str, str]:
+        """
+        The limits ci.yml's job `name` (lane or tail) hands to lane.yml.
+        """
+        text = self.CI.read_text(encoding="utf-8")
+        block = text[text.index(f"\n  {name}:\n"):].split("\n\n")[0]
+        return dict(re.findall(r"^      (\w+_minutes): (.+)$", block, re.MULTILINE))
+
+    def job_and_steps(self, body: str, name: str) -> tuple[int, int]:
+        """
+        A job's limit and its steps' limits added up (a lane job's from what its caller hands it).
+        """
+        values = self.call(name) if name != "build" else {}
+        job    = re.search(r"^    timeout-minutes: (.+)$", body, re.MULTILINE)
+        assert job
+        def number(expression: str) -> int:
+            if found := re.search(r"inputs\.(\w+_minutes)", expression):
+                expression = values[found.group(1)]
+            return max(map(int, re.findall(r"\d+", expression)))
+        steps = sum(number(minutes) for minutes in re.findall(r"^        timeout-minutes: (.+)$", body, re.MULTILINE))
+        return number(job.group(1)), steps
+
     def limits(self, step: str) -> tuple[int, int]:
         """
         A step's limit for one test and for a suite (the same when it has one number).
@@ -2345,7 +2367,10 @@ class TestWorkflowLimits:
         text  = self.WORKFLOW.read_text(encoding="utf-8")
         found = re.search(rf"- name: {step}\n(?:\s+#.*\n)*\s+timeout-minutes: (.+)\n", text)
         assert found, f"no timeout-minutes on the step {step}"
-        numbers = [int(number) for number in re.findall(r"\d+", found.group(1))]
+        expression = found.group(1)
+        if named := re.search(r"inputs\.(\w+_minutes)", expression):
+            expression = self.call("lane")[named.group(1)]
+        numbers = [int(number) for number in re.findall(r"\d+", expression)]
         return numbers[0], numbers[-1]
 
     def test_a_suite_step_outlasts_the_scripts_own_limit(self, script: ModuleType) -> None:
@@ -2456,17 +2481,13 @@ class TestWorkflowLimits:
         assert self.limits("Show what holds the memory") == (1, 1)
 
     def test_each_job_outlasts_its_steps_and_together_they_stay_inside_120_minutes(self) -> None:
-        total = 0
-        for name, body in {"build": self.build_job(), "lane": self.lane_job()}.items():
-            job   = re.search(r"^    timeout-minutes: (\d+)", body, re.MULTILINE)
-            # the lane's set-up steps are short caps that rarely add up: its long steps are the wait and the tests
-            steps = sum(max(map(int, re.findall(r"\d+", minutes)))
-                        for minutes in re.findall(r"^        timeout-minutes: (.+)", body, re.MULTILINE))
-            if name == "lane":
-                steps = sum(self.limits(step)[1] for step in ("Wait for the build", "Run the tests"))
-            assert job and int(job.group(1)) > steps, name
-            total += int(job.group(1))
-        assert total <= 120
+        build = self.job_and_steps(self.build_job(), "build")
+        ui    = self.job_and_steps(self.lane_job(), "lane")
+        tail  = self.job_and_steps(self.lane_job(), "tail")
+        for job, steps in (build, ui, tail):
+            assert job > steps
+        assert ui[0] <= 120, "a UI lane runs beside the build"
+        assert build[0] + tail[0] <= 120, "the tail lane runs after the build"
 
     def test_the_audit_fixture_goes_to_the_tests_in_the_build_tar(self) -> None:
         text = self.WORKFLOW.read_text(encoding="utf-8")

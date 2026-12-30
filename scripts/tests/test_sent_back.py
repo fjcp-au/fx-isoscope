@@ -7,6 +7,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -45,7 +46,12 @@ class TestSentBack:
             return subprocess.CompletedProcess(argv, 0, "no", "")
 
         SentBack(since=1234.4, ask=ask).asked()
-        assert seen == [["build-queue", "--command", "sent-back", "--since", "1234"]]
+        assert seen == [["build-queue", "--command", "sent-back", "--since", SentBack(since=1234.4).since_iso()]]
+
+    def test_the_time_is_iso_8601_with_an_offset(self) -> None:
+        parsed = datetime.fromisoformat(SentBack(since=1234.4).since_iso())
+        assert parsed.utcoffset() is not None
+        assert parsed.timestamp() == 1234
 
     def test_it_asks_once_per_interval(self) -> None:
         now   = [0.0]

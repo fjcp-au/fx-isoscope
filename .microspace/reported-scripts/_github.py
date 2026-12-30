@@ -151,6 +151,7 @@ class GitHubRun:
             print(f"could not cancel the run, it ends on its own: {failure}")
         print(SENT_BACK_MESSAGE)
         raise RunSentBack
+
     def to_failure_log(self, run: dict[str, object]) -> str:
         lines = self.gh("run", "view", str(run["databaseId"]), "--log-failed", check=False).splitlines()
         return "\n".join([f"the last {min(LOG_TAIL, len(lines))} of {len(lines)} failed-step lines:", *lines[-LOG_TAIL:]])

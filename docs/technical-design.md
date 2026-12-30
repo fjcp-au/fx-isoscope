@@ -886,7 +886,7 @@ FXIsoscope is never installed on a Mac itself. It is installed onto an iPhone fr
   - **`ui-1`:** the classes in `UI_FIRST_HALF` (`WindowListUITests`, `AgentUITests`, `TranscriptFollowUITests`), one `-only-testing:` each; about half the UI tests.
   - **`ui-2`:** `-only-testing:FXIsoscopeUITests` with a `-skip-testing:` for each `ui-1` class and for `IPadLayoutUITests`; a new class lands here, so none is missed.
   - **The rebalance line:** a half that takes over `REBALANCE_AFTER` (20 min) ends its report with "ui-N took M min: move a class between the halves (UI_FIRST_HALF)"; never for `unit` or `only`.
-  - **A send-back cancels the run (034138):** while it waits, `xcode-test` asks `build-queue` (`--command sent-back --since <start>`, through `_sent_back.py`, at most every 15 s) whether the item was sent back
+  - **A send-back cancels the run (034138):** while it waits, `xcode-test` asks `build-queue` (`--command sent-back --since <start>`, the start an ISO 8601 time with an offset, through `_sent_back.py`, at most every 15 s) whether the item was sent back
     - **yes:** a GitHub run is cancelled with `gh run cancel` (a failed cancel is said, and the run ends on its own); a local xcodebuild is killed, and `build-queue run` frees the slot
     - **exit 6** and the message "item was sent back: run cancelled, nothing to rerun", which differs from the replaced-run message (exit 5)
     - **any doubt** (no `build-queue`, a failed call, no `yes`) answers no, so a run is never cancelled by mistake

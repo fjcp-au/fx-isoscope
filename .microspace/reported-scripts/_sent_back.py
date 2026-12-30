@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import subprocess
 import time
+from datetime import datetime
 from collections.abc import Callable
 from dataclasses     import dataclass, field
 
@@ -42,7 +43,10 @@ class SentBack:
         return cls(since=time.time())
 
     def argv(self) -> list[str]:
-        return [BUILD_QUEUE, "--command", "sent-back", "--since", f"{self.since:.0f}"]
+        return [BUILD_QUEUE, "--command", "sent-back", "--since", self.since_iso()]
+
+    def since_iso(self) -> str:
+        return datetime.fromtimestamp(self.since).astimezone().isoformat(timespec="seconds")
 
     def asked(self) -> bool:
         now = self.clock()

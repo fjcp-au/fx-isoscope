@@ -102,8 +102,23 @@ class TestGitHubWait:
         assert "run the same tool again" not in out
 
     def test_no_send_back_waits_as_before(self) -> None:
-        command = FakeCommand([[RUNNING]])
-        assert self.run_of(command, SentBack(since=1.0, ask=answer("no"))).execute() == _github.PASSED_EXIT
+        class InProgressOnce(FakeCommand):
+            def __call__(self, argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+                if argv[:3] == ["gh", "run", "view"] and "--log-failed" not in argv and self.views == 0:
+                    self.views += 1
+                    self.calls.append(argv)
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(RUNNING), "")
+                return super().__call__(argv, cwd)
+
+        asks: list[list[str]] = []
+
+        def ask(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            asks.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "no", "")
+
+        command = InProgressOnce([[RUNNING]])
+        assert self.run_of(command, SentBack(since=1.0, ask=ask, every=0)).execute() == _github.PASSED_EXIT
+        assert len(asks) >= 1
         assert not any(call[:3] == ["gh", "run", "cancel"] for call in command.calls)
 
     def test_no_check_never_cancels(self) -> None:

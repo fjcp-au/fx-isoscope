@@ -4,11 +4,13 @@ Tests for 034138: a run is cancelled when its item was sent back. No gh, git or 
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import time
 from datetime import datetime
 from pathlib import Path
+from types   import ModuleType
 
 import pytest
 
@@ -16,8 +18,20 @@ import _github
 import _sent_back
 from _github       import GitHubRun
 from _sent_back    import SENT_BACK_EXIT, SENT_BACK_MESSAGE, SentBack
-from conftest      import load
 from test_github   import FakeCommand, RUNNING
+from test_xcode_test import script  # noqa: F401  (the fixture that loads xcode-test with its module registered)
+
+
+class StillRunning(FakeCommand):
+    """
+    A run that never completes by itself: `gh run view` keeps saying in_progress
+    """
+
+    def __call__(self, argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
+        if argv[:3] == ["gh", "run", "view"] and "--log-failed" not in argv:
+            self.calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, json.dumps(RUNNING), "")
+        return super().__call__(argv, cwd)
 
 
 def answer(out: str, code: int = 0) -> _sent_back.Ask:
@@ -78,7 +92,7 @@ class TestGitHubWait:
         return GitHubRun(root=Path("."), suite="unit", command=command, sleep=lambda seconds: None, sent_back=check)
 
     def test_a_send_back_cancels_the_run_and_ends_with_its_own_code(self, capsys: pytest.CaptureFixture[str]) -> None:
-        command = FakeCommand([[RUNNING]])
+        command = StillRunning([[RUNNING]])
         run     = self.run_of(command, SentBack(since=1.0, ask=answer("yes")))
         assert run.execute() == SENT_BACK_EXIT == _github.SENT_BACK_EXIT
         cancel = [call for call in command.calls if call[:3] == ["gh", "run", "cancel"]]
@@ -97,7 +111,7 @@ class TestGitHubWait:
         assert self.run_of(command, None).execute() == _github.PASSED_EXIT
 
     def test_a_failed_cancel_is_said_and_the_run_still_stops_waiting(self, capsys: pytest.CaptureFixture[str]) -> None:
-        class Failing(FakeCommand):
+        class Failing(StillRunning):
             def __call__(self, argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
                 if argv[:3] == ["gh", "run", "cancel"]:
                     return subprocess.CompletedProcess(argv, 1, "", "network")
@@ -112,8 +126,7 @@ class TestGitHubWait:
 
 
 class TestLocalRun:
-    def test_a_send_back_kills_xcodebuild(self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-        script = load("xcode-test")
+    def test_a_send_back_kills_xcodebuild(self, script: ModuleType, monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
         monkeypatch.setattr(script, "WATCH_EVERY", 0.1)
         monkeypatch.setattr(script, "KILL_GRACE", 2.0)
         (stub := tmp_path / "build.py").write_text("import time\ntime.sleep(60)\n", encoding="utf-8")

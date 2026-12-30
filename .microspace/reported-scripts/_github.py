@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import subprocess
 import time
+from datetime import datetime
 from collections.abc import Callable
 from dataclasses     import dataclass
 from pathlib         import Path
@@ -29,7 +30,7 @@ LOG_TAIL:      int = 40
 FOUND_SECONDS: Seconds = 120
 WAIT_SECONDS:  Seconds = 2700
 POLL_SECONDS:  Seconds = 15
-RUN_FIELDS:    str = "databaseId,status,conclusion,url,headBranch,displayTitle"
+RUN_FIELDS:    str = "databaseId,status,conclusion,url,headBranch,displayTitle,createdAt"
 
 type Command = Callable[[list[str], Path], subprocess.CompletedProcess[str]]
 
@@ -74,6 +75,7 @@ class GitHubRun:
             # a found run counts as this tool's own on the checkout's own branch; until build-queue names the run on the
             # claim (032439), a found run on any other branch is left running
             run = {**run, "started": bool(run.get("started")) or run.get("headBranch") == branch}
+            self.to_run_start(run)
             print(f"run: {run['url']}")
             run = self.wait_for(run)
         except RunRefused as refusal:
@@ -131,6 +133,13 @@ class GitHubRun:
         mine = [each for each in runs if str(each["displayTitle"]).split() == self.title]
         # a cancelled run is passed over, so only cancelled ones start a fresh run
         return next((each for each in mine if each["conclusion"] != "cancelled"), None)
+
+    def to_run_start(self, run: dict[str, object]) -> None:
+        """
+        A send-back counts from the run's own start, so a rerun after the wait limit sees one made between the waits
+        """
+        if self.sent_back and isinstance(created := run.get("createdAt"), str):
+            self.sent_back.since = datetime.fromisoformat(created).timestamp()
 
     def wait_for(self, run: dict[str, object]) -> dict[str, object]:
         deadline = time.monotonic() + WAIT_SECONDS

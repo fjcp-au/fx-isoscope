@@ -137,6 +137,18 @@ class TestGitHubWait:
         assert self.run_of(command, SentBack(since=1.0, ask=answer("yes"))).execute() == SENT_BACK_EXIT
         assert any(call[:3] == ["gh", "run", "cancel"] for call in command.calls)
 
+    def test_the_check_counts_from_the_runs_own_start(self) -> None:
+        seen: list[list[str]] = []
+
+        def ask(argv: list[str]) -> subprocess.CompletedProcess[str]:
+            seen.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "yes", "")
+
+        found   = {**OWN, "createdAt": "2026-12-30T01:00:00Z"}
+        command = StillRunning([[found]])
+        assert self.run_of(command, SentBack(since=time.time(), ask=ask)).execute() == SENT_BACK_EXIT
+        assert datetime.fromisoformat(seen[0][-1]).timestamp() == datetime.fromisoformat("2026-12-30T01:00:00+00:00").timestamp()
+
     def test_no_check_never_cancels(self) -> None:
         command = FakeCommand([[RUNNING]])
         assert self.run_of(command, None).execute() == _github.PASSED_EXIT

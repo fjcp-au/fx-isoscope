@@ -22,6 +22,11 @@ from test_github   import FakeCommand, RUNNING
 from test_xcode_test import script  # noqa: F401  (the fixture that loads xcode-test with its module registered)
 
 
+# a run found on the checkout's own branch (the fake's tip is origin/feat/x), and one on another branch
+OWN:   dict[str, object] = {**RUNNING, "headBranch": "feat/x"}
+OTHER: dict[str, object] = {**RUNNING, "headBranch": "feat/other"}
+
+
 class StillRunning(FakeCommand):
     """
     A run that never completes by itself: `gh run view` keeps saying in_progress
@@ -92,7 +97,7 @@ class TestGitHubWait:
         return GitHubRun(root=Path("."), suite="unit", command=command, sleep=lambda seconds: None, sent_back=check)
 
     def test_a_send_back_cancels_the_run_and_ends_with_its_own_code(self, capsys: pytest.CaptureFixture[str]) -> None:
-        command = StillRunning([[RUNNING]])
+        command = StillRunning([[OWN]])
         run     = self.run_of(command, SentBack(since=1.0, ask=answer("yes")))
         assert run.execute() == SENT_BACK_EXIT == _github.SENT_BACK_EXIT
         cancel = [call for call in command.calls if call[:3] == ["gh", "run", "cancel"]]
@@ -116,10 +121,21 @@ class TestGitHubWait:
             asks.append(argv)
             return subprocess.CompletedProcess(argv, 0, "no", "")
 
-        command = InProgressOnce([[RUNNING]])
+        command = InProgressOnce([[OWN]])
         assert self.run_of(command, SentBack(since=1.0, ask=ask, every=0)).execute() == _github.PASSED_EXIT
         assert len(asks) >= 1
         assert not any(call[:3] == ["gh", "run", "cancel"] for call in command.calls)
+
+    def test_a_found_run_on_another_branch_is_left_running(self, capsys: pytest.CaptureFixture[str]) -> None:
+        command = StillRunning([[OTHER]])
+        assert self.run_of(command, SentBack(since=1.0, ask=answer("yes"))).execute() == SENT_BACK_EXIT
+        assert not any(call[:3] == ["gh", "run", "cancel"] for call in command.calls)
+        assert "left running" in capsys.readouterr().out
+
+    def test_a_run_this_tool_started_is_cancelled_on_any_branch(self) -> None:
+        command = StillRunning([[], [OTHER]])
+        assert self.run_of(command, SentBack(since=1.0, ask=answer("yes"))).execute() == SENT_BACK_EXIT
+        assert any(call[:3] == ["gh", "run", "cancel"] for call in command.calls)
 
     def test_no_check_never_cancels(self) -> None:
         command = FakeCommand([[RUNNING]])
@@ -132,7 +148,7 @@ class TestGitHubWait:
                     return subprocess.CompletedProcess(argv, 1, "", "network")
                 return super().__call__(argv, cwd)
 
-        run = self.run_of(Failing([[RUNNING]]), SentBack(since=1.0, ask=answer("yes")))
+        run = self.run_of(Failing([[OWN]]), SentBack(since=1.0, ask=answer("yes")))
         assert run.execute() == SENT_BACK_EXIT
         assert "could not cancel the run" in capsys.readouterr().out
 

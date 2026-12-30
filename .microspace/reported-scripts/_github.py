@@ -13,6 +13,8 @@ from dataclasses     import dataclass
 from pathlib         import Path
 from typing          import Self
 
+from _sent_back import SENT_BACK_EXIT, SENT_BACK_MESSAGE, SentBack
+
 type Seconds = float
 
 PASSED_EXIT:   int = 0
@@ -21,7 +23,7 @@ REFUSED_EXIT:  int = 2
 WAITING_EXIT:  int = 5
 REPO:          str = "fjcp-au/fx-isoscope"
 WORKFLOW:      str = "ci.yml"
-GH_COMMANDS:   frozenset[tuple[str, str]] = frozenset({("workflow", "run"), ("run", "list"), ("run", "view")})
+GH_COMMANDS:   frozenset[tuple[str, str]] = frozenset({("workflow", "run"), ("run", "list"), ("run", "view"), ("run", "cancel")})
 GH_FLAGS:      frozenset[str] = frozenset({"--ref", "--workflow", "--commit", "--limit", "--json", "--log-failed", "-f"})
 LOG_TAIL:      int = 40
 FOUND_SECONDS: Seconds = 120
@@ -33,6 +35,9 @@ type Command = Callable[[list[str], Path], subprocess.CompletedProcess[str]]
 
 
 class RunRefused(Exception): ...
+
+
+class RunSentBack(Exception): ...
 
 
 def host_command(argv: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:
@@ -50,10 +55,12 @@ class GitHubRun:
     filter:  str = ""
     command: Command = host_command
     sleep:   Callable[[Seconds], None] = time.sleep
+    # asked on each poll of the wait; None (the default) never cancels
+    sent_back: SentBack | None = None
 
     @classmethod
     def from_root(cls, root: Path, suite: str, filter: str = "") -> Self:
-        return cls(root=root, suite=suite, filter=filter)
+        return cls(root=root, suite=suite, filter=filter, sent_back=SentBack.from_now())
 
     @property
     def title(self) -> list[str]:
@@ -69,6 +76,8 @@ class GitHubRun:
         except RunRefused as refusal:
             print(f"refused: {refusal}")
             return REFUSED_EXIT
+        except RunSentBack:
+            return SENT_BACK_EXIT
 
         if run["status"] != "completed":
             print(f"still running after {WAIT_SECONDS:.0f} s: {run['url']}\nrun the same tool again to keep waiting for it")
@@ -126,8 +135,22 @@ class GitHubRun:
         while run["status"] != "completed" and time.monotonic() < deadline:
             self.sleep(POLL_SECONDS)
             run = json.loads(self.gh("run", "view", str(run["databaseId"]), "--json", RUN_FIELDS))
+            if run["status"] != "completed" and self.sent_back and self.sent_back.asked():
+                self.to_cancelled(run)
         return run
 
+    def to_cancelled(self, run: dict[str, object]) -> None:
+        """
+        The item was sent back: cancel the run this tool started or found, then stop. A failed cancel is said, and the run
+        ends on its own, as before.
+        """
+        try:
+            self.gh("run", "cancel", str(run["databaseId"]))
+            print(f"cancelled {run['url']}")
+        except RunRefused as failure:
+            print(f"could not cancel the run, it ends on its own: {failure}")
+        print(SENT_BACK_MESSAGE)
+        raise RunSentBack
     def to_failure_log(self, run: dict[str, object]) -> str:
         lines = self.gh("run", "view", str(run["databaseId"]), "--log-failed", check=False).splitlines()
         return "\n".join([f"the last {min(LOG_TAIL, len(lines))} of {len(lines)} failed-step lines:", *lines[-LOG_TAIL:]])

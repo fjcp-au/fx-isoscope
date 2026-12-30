@@ -61,7 +61,8 @@ from dataclasses     import dataclass, field
 from pathlib         import Path
 from typing      import Any, Iterator, Self
 
-from _github import GitHubRun, REFUSED_EXIT
+from _github    import GitHubRun, REFUSED_EXIT
+from _sent_back import SENT_BACK_EXIT, SENT_BACK_MESSAGE, SentBack
 
 type AgentName = str
 type ItemID    = str
@@ -773,8 +774,10 @@ class XcodeRun:
         if self.runner:
             # one log for the run's steps, so the machine's size and an earlier build stay beside this one
             append_log(self.root, f"== {self.step or self.action} ==")
+        # a send-back of the item stops the run (034138); a run outside a queued slot counts from now
+        sent_back = SentBack(since=queued_since() or time.time())
         output, code = run_watched(self.to_argv(), self.root, run_deadline(started), watch, echo=self.runner,
-                                   runlog=runlog if self.runner else None)
+                                   runlog=runlog if self.runner else None, sent_back=sent_back)
         if self.runner:
             runlog.finish(output)
         else:
@@ -993,7 +996,7 @@ class Sampler:
 
 
 def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatch | None,
-                echo: bool = False, runlog: RunLog | None = None) -> tuple[str, int]:
+                echo: bool = False, runlog: RunLog | None = None, sent_back: SentBack | None = None) -> tuple[str, int]:
     """
     Run xcodebuild to its end, unless a SpringBoard crash or the deadline comes first: either kills it.
     With echo, every line xcodebuild writes is printed as it comes, with a line for each phase change (PHASE_LINES), and a
@@ -1039,6 +1042,8 @@ def run_watched(argv: list[str], root: Path, deadline: Seconds, watch: CrashWatc
                 return killed(proc, f"error: SpringBoard crashed in the simulator ({crash.name}), so the run was "
                                     f"stopped at its first crash; the shared library cache may be gone: {REPAIR}",
                               CRASHED_CODE, reader)
+            if sent_back and sent_back.asked():
+                return killed(proc, SENT_BACK_MESSAGE, SENT_BACK_EXIT, reader)
             if time.monotonic() >= deadline:
                 return killed(proc, f"error: xcodebuild timed out after {RUN_TIMEOUT // 60} min and was killed",
                               TIMED_OUT_CODE, reader)

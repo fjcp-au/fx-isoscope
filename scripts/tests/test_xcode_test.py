@@ -21,6 +21,8 @@ from typing          import Any, Self
 
 import pytest
 
+from _sent_back import SentBack
+
 SCRIPT: Path = Path(os.environ.get("XCODE_TEST_SCRIPT")
                     or Path(__file__).resolve().parents[2] / ".microspace" / "reported-scripts" / "xcode-test.py")
 
@@ -47,6 +49,8 @@ def script(monkeypatch: pytest.MonkeyPatch, tmp_path_factory: pytest.TempPathFac
     spec.loader.exec_module(module)
     # a test run never takes the Mac's real simulator lock (another run may hold it)
     monkeypatch.setattr(module, "SIMULATOR_LOCK", tmp_path_factory.mktemp("lock") / "simulator.lock")
+    # a test run never asks the real build-queue whether its item was sent back (034138); the answer is no
+    monkeypatch.setattr(module, "SentBack", lambda since: SentBack(since=since, ask=lambda argv: subprocess.CompletedProcess(argv, 0, "no", "")))
     return module
 
 
